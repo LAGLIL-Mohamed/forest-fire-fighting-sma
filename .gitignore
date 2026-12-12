@@ -1,0 +1,20 @@
+# Environnements virtuels (inclut votre dossier .env vu sur l'image)
+.env/
+venv/
+.venv/
+env/
+ENV/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Fichiers de logs générés
+*.log
+simulation_log.txt
+
+# Éditeurs de texte / OS (optionnel mais recommandé)
+.vscode/
+.idea/
+.DS_Store
