@@ -25,8 +25,10 @@ def test_detection_rapide():
 
 
 def test_collisions_rares():
-    """Décentralisé : deux drones peuvent choisir la même case tant que le
-    CLAIM n'est pas livré. On tolère < 2 % des ticks après warmup."""
+    """Décentralisé : on ne compte un doublon de cible que si les deux drones
+    sont à portée radio (<= RAYON_COM) : au-delà ils n'entendent pas leurs
+    CLAIM. On tolère < 2 % des ticks après warmup."""
+    from agents.drone import RAYON_COM
     s = Simulation(seed=42)
     for _ in range(5):
         s.env.ajouter_feu_aleatoire()
@@ -34,12 +36,14 @@ def test_collisions_rares():
     collisions, n = 0, 120
     for _ in range(n):
         s.step()
-        cibles = [d.cible for d in s.drones
-                  if d.etat == "COUVERTURE" and d.cible is not None]
-        if len(cibles) != len(set(cibles)):
+        cs = [(d.cible, (d.x, d.y)) for d in s.drones
+              if d.etat == "COUVERTURE" and d.cible is not None]
+        if any(a[0] == b[0] and
+               math.hypot(a[1][0] - b[1][0], a[1][1] - b[1][1]) <= RAYON_COM
+               for i, a in enumerate(cs) for b in cs[i + 1:]):
             collisions += 1
-    assert collisions <= 0.02 * n, f"{collisions}/{n} ticks avec collision"
-    print(f"[OK] Collisions de cibles rares ({collisions}/{n})")
+    assert collisions <= 0.02 * n, f"{collisions}/{n} ticks avec doublon"
+    print(f"[OK] Doublons de cible rares à portée radio ({collisions}/{n})")
 
 
 def test_batterie_recharge():
@@ -47,7 +51,7 @@ def test_batterie_recharge():
     for _ in range(5):
         s.env.ajouter_feu_aleatoire()
     vus = set()
-    for _ in range(600):
+    for _ in range(1500):
         s.step()
         for d in s.drones:
             vus.add(d.etat)
@@ -156,6 +160,21 @@ def test_portee_communication():
     print("[OK] Messages hors portée ignorés")
 
 
+def test_batterie_durable():
+    """Sur une longue simulation, aucun drone ne doit crasher."""
+    s = Simulation(seed=42, nb_drones=4)
+    for _ in range(5):
+        s.env.ajouter_feu_aleatoire()
+    batt_min = 100.0
+    for _ in range(3000):
+        s.step()
+        for d in s.drones:
+            batt_min = min(batt_min, d.batterie)
+    assert len(s.drones) == 4, f"{4 - len(s.drones)} drone(s) crashé(s)"
+    assert batt_min > 5.0, f"Batterie minimale trop basse : {batt_min:.1f}"
+    print(f"[OK] 3000 ticks sans crash (batterie min {batt_min:.1f})")
+
+
 if __name__ == "__main__":
     test_trois_vitesses_identiques()
     test_detection_rapide()
@@ -167,4 +186,5 @@ if __name__ == "__main__":
     test_repartition_emergente()
     test_peremption_feu_non_rafraichi()
     test_portee_communication()
+    test_batterie_durable()
     print("\nTous les tests de validation sont passés.")

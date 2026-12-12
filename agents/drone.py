@@ -27,6 +27,8 @@ AGE_PLAFOND   = 50    # plafonnement de l'âge dans le score de cible
 POIDS_AGE     = 1.0   # attraction vers les zones peu vues
 POIDS_DIST    = 0.3   # pénalité de distance
 POIDS_REPULS  = 15.0  # répulsion vis-à-vis des cibles claimées par les voisins
+MEMOIRE_CIBLES   = 4     # nb de dernières cibles retenues (anti ping-pong A-B-A)
+PENALITE_RECENTE = 50.0  # pénalité pour une cible choisie récemment
 
 
 class CarteMemoire:
@@ -52,6 +54,8 @@ class Drone:
         self.base_position   = base_position
         self.quadrant_centre = quadrant_centre
         self.bus             = bus
+        if self.bus is not None:
+            self.bus.enregistrer_agent(self.id)   # boîte aux lettres
 
         self.carte    = CarteMemoire(taille)
         self.tick     = 0
@@ -72,6 +76,7 @@ class Drone:
 
         # Couverture
         self.cible         = None
+        self.cibles_recentes = deque(maxlen=MEMOIRE_CIBLES)
         self.claim_expire  = 0
         self.claims_autres = {}
         self.front_connu   = {}
@@ -220,15 +225,24 @@ class Drone:
                 self.claims_autres[cell] = max(
                     self.claims_autres.get(cell, 0), expire)
                 if self.cible == cell:
-                    self.cible = None
+                    # Conflit : la cible la plus proche la garde (égalité :
+                    # id le plus petit). Sans départage, les deux drones la
+                    # lâchent en même temps et personne ne la couvre.
+                    d_moi = math.hypot(cell[0] - self.x, cell[1] - self.y)
+                    d_autre = (math.hypot(cell[0] - pos[0], cell[1] - pos[1])
+                               if pos is not None else float("inf"))
+                    if (d_autre, str(msg.get("sender"))) < (d_moi, self.id):
+                        self.cible = None
 
         elif perf == "REQUEST":
             cell = tuple(content.get("cell", ()))
             if len(cell) != 2:
                 return
             dist = math.hypot(cell[0] - self.x, cell[1] - self.y)
+            disponible = (self.etat == "EXPLORATION"
+                          or (self.etat == "COUVERTURE" and self.cible is None))
             peut_accepter = (
-                self.etat == "EXPLORATION"
+                disponible
                 and self.batterie > 50.0
                 and dist < 20
                 and cell not in self.claims_autres
@@ -301,9 +315,14 @@ class Drone:
             return None
 
         claimed = set(self.claims_autres.keys())
-        candidates = [c for c in self.front_connu if c not in claimed]
+        # On exclut : les cases déjà claimées par un voisin (pas de
+        # superposition) et la case sous le drone (sinon il reste planté
+        # sur sa cible : tout ce qu'il voit a un âge ~0 et la distance 0
+        # gagne toujours).
+        candidates = [c for c in self.front_connu
+                      if c not in claimed and c != (self.x, self.y)]
         if not candidates:
-            candidates = list(self.front_connu.keys())
+            return None     # tout est pris : le drone patrouille (cf. etape)
 
         def score(c):
             d   = math.hypot(c[0] - self.x, c[1] - self.y)
@@ -311,10 +330,16 @@ class Drone:
             age = min(age, AGE_PLAFOND)
             repuls = sum(1.0 / (1.0 + math.hypot(c[0] - a[0], c[1] - a[1]))
                          for a in claimed)
-            return POIDS_AGE * age - POIDS_DIST * d - POIDS_REPULS * repuls
+            # Anti ping-pong : une seule "dernière cible" ne suffit pas
+            # (A->B->A passe à travers), on retient les N dernières.
+            recente = PENALITE_RECENTE if c in self.cibles_recentes else 0.0
+            return (POIDS_AGE * age - POIDS_DIST * d
+                    - POIDS_REPULS * repuls - recente)
 
         # max du score ; départage déterministe par coordonnées
-        return max(candidates, key=lambda c: (score(c), -c[0], -c[1]))
+        cible = max(candidates, key=lambda c: (score(c), -c[0], -c[1]))
+        self.cibles_recentes.append(cible)
+        return cible
 
     # ================================================================
     #  6. Déplacement
@@ -498,21 +523,28 @@ class Drone:
             if self.cible is not None:
                 if (self.x, self.y) != self.cible:
                     self._avancer_vers(self.cible)
-                elif self.tick % PERIODE_REEVALUATION == 0:
+                # Le CLAIM est renouvelé aussi en route : un voisin qui entre
+                # dans la portée radio après le choix doit pouvoir l'entendre.
+                if self.tick % PERIODE_REEVALUATION == 0:
                     self._envoyer_claim(self.cible)
+            else:
+                # Aucune cible libre (tout le front est claimé par des
+                # voisins) : on patrouille au lieu de doubler un autre drone.
+                self._explorer(env)
 
         else:  # EXPLORATION
-            # Mode éco : sans feu connu et batterie moyenne, on économise
-            eco = self.batterie < BATTERIE_ECO and self.tick % 2 == 1
-            if eco:
-                pass
-            elif not self.quadrant_atteint:
-                self._avancer_quadrant()
-            else:
-                nxt = self._patrouille_quadrant(env)
-                self._avancer_vers(nxt)
+            self._explorer(env)
 
         return self.preparer_messages()
+
+    def _explorer(self, env):
+        # Mode éco : batterie moyenne, on ne bouge qu'un tick sur deux
+        if self.batterie < BATTERIE_ECO and self.tick % 2 == 1:
+            return
+        if not self.quadrant_atteint:
+            self._avancer_quadrant()
+        else:
+            self._avancer_vers(self._patrouille_quadrant(env))
 
     # ================================================================
     #  9. Log (instrumentation)
