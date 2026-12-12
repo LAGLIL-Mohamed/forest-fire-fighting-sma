@@ -24,8 +24,11 @@ class EnvironnementIntelligent:
         self.carburant[self.type_terrain == 2] = 80
         self.carburant[self.type_terrain == 4] = 0      # base incombustible
 
+        # --- NOUVEAU : Foyer initial de 3x3 pour forcer l'intervention ---
         self.feu_intensite = np.zeros((taille, taille), dtype=float)
-        self.feu_intensite[10, 10] = 10.0
+        for dx in range(3):
+            for dy in range(3):
+                self.feu_intensite[10 + dy, 10 + dx] = 50.0
 
     def initialiser_humidite(self):
         self.humidite = np.random.uniform(
@@ -39,7 +42,14 @@ class EnvironnementIntelligent:
         x = random.randint(0, self.taille - 1)
         y = random.randint(0, self.taille - 1)
         if self.type_terrain[y, x] in (1, 2) and self.carburant[y, x] > 0:
-            self.feu_intensite[y, x] = 10.0
+            self.feu_intensite[y, x] = 50.0
+
+    def eteindre(self, x, y, degats):
+        """Action des pompiers : réduit l'intensité du feu d'une case."""
+        if not (0 <= x < self.taille and 0 <= y < self.taille):
+            return 0.0
+        self.feu_intensite[y, x] = max(0.0, self.feu_intensite[y, x] - degats)
+        return float(self.feu_intensite[y, x])
 
     def percevoir(self, x, y, rayon=3):
         resultat = {"feux": {}, "terrain": {}, "cases_vues": set(),
@@ -55,13 +65,15 @@ class EnvironnementIntelligent:
         return resultat
 
     def mettre_a_jour(self):
+        """Physique équilibrée : le feu s'épuise tout seul, les camions peuvent gagner."""
         nouveau_feu = self.feu_intensite.copy()
         for y in range(self.taille):
             for x in range(self.taille):
                 if self.feu_intensite[y, x] > 0:
-                    self.carburant[y, x] -= 2.0
+                    self.carburant[y, x] -= 5.0
+                    
                     if self.carburant[y, x] > 0:
-                        nouveau_feu[y, x] = min(100.0, nouveau_feu[y, x] + 5.0)
+                        nouveau_feu[y, x] = min(100.0, nouveau_feu[y, x] + 2.0)
                     else:
                         nouveau_feu[y, x] -= 10.0
                         if nouveau_feu[y, x] <= 0:
@@ -69,15 +81,16 @@ class EnvironnementIntelligent:
                             if self.type_terrain[y, x] in (1, 2):
                                 self.type_terrain[y, x] = 0
                                 self.carburant[y, x] = 0
+                                
                     if self.feu_intensite[y, x] > 30:
                         for vy, vx in ((y-1,x),(y+1,x),(y,x-1),(y,x+1)):
                             if 0 <= vy < self.taille and 0 <= vx < self.taille:
                                 if (self.type_terrain[vy, vx] in (1, 2)
                                         and self.carburant[vy, vx] > 0
                                         and nouveau_feu[vy, vx] == 0):
-                                    prob = (1.0 - self.humidite[vy, vx]) * 0.05
+                                    prob = (1.0 - self.humidite[vy, vx]) * 0.02
                                     if (vx - x, vy - y) == self.vent_dir:
-                                        prob += self.vent_force * 0.15
+                                        prob += self.vent_force * 0.08
                                     if random.random() < prob:
                                         nouveau_feu[vy, vx] = 5.0
         self.feu_intensite = nouveau_feu
