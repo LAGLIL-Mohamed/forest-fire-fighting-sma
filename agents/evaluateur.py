@@ -1,18 +1,17 @@
-"""Évaluateur : fusionne les témoignages des drones et publie au Chef la liste
-COMPLÈTE et SCORÉE des zones en feu. Il n'accède plus à l'environnement : le
-type de terrain vient des drones (repli sur env seulement si absent)."""
+"""Évaluateur : fusionne les témoignages des drones, regroupe les cases en
+FOYERS (E1), score avec vent / croissance / confiance (E2, E7), journalise (E9)."""
+import math
+from collections import deque
 
-SCORE_MAISON       = 100.0
-SCORE_FORET        = 10.0
-POIDS_INTENSITE    = 0.2
-BONUS_FRONT_MAX    = 4.0      # case de bordure (peu de voisins en feu) = atteignable
-BONUS_PROX_MAISON  = 15.0     # forêt à <= RAYON_PROX_MAISON d'une maison en feu
-RAYON_PROX_MAISON  = 3
+import config as C
 
-TTL_ZONE           = 30       # zone non rafraîchie depuis N ticks : oubliée
-DELAI_IGNORE_ETEINT = 8       # on ignore les témoignages périmés juste après extinction
-PERIODE_ENVOI      = 3
-MAX_ZONES_ENVOYEES = 80
+P = C.EVAL
+ABONNEMENTS = {"INFORM:front", "INFORM:nouvelles_cases",
+               "INFORM:feux_disparus", "INFORM:maisons"}
+
+
+def _cheb(a, b):
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
 
 
 class Evaluateur:
@@ -21,32 +20,40 @@ class Evaluateur:
         self.bus = bus
         self.chef_id = chef_id
         if self.bus is not None:
-            self.bus.enregistrer_agent(self.id)
+            self.bus.enregistrer_agent(self.id, ABONNEMENTS)
 
-        # {(x, y): {"type", "intensite", "vu", "score"}}
-        self.zones_prioritaires = {}
-        self._eteintes = {}                 # cell -> tick jusqu'où on l'ignore
+        self.zones_prioritaires = {}      # cell -> {type, intensite, vu}
+        self._eteintes = {}
         self._a_envoye_non_vide = False
         self.tick = 0
+        self.vent = ((1, 0), 0.5)
+        self.maisons = set()
+        self._foyers_prec = {}
+        self._cpt_foyer = 0
+        self._hist = {}
+        self._connus = set()
+        self.foyers = []
+        self.journal = deque(maxlen=200)
 
     # ------------------------------------------------------------
     def _type_zone(self, cell, terrain, env):
         t = terrain.get(cell)
-        if t is None and env is not None:            # repli (anciens messages)
+        if t is None and env is not None:
             t = int(env.type_terrain[cell[1], cell[0]])
         return {2: "MAISON", 1: "FORET"}.get(t)
 
     def etape(self, env, messages_recus):
         self.tick += 1
         changement = False
-
         for msg in messages_recus:
             if msg.get("performative") != "INFORM":
                 continue
             content = msg.get("content", {}) or {}
             t = content.get("type")
-
             if t in ("nouvelles_cases", "front"):
+                v = content.get("vent")
+                if v:
+                    self.vent = (tuple(v["dir"]), float(v["force"]))
                 cases = content.get("cases" if t == "nouvelles_cases" else "front", {})
                 terrain = content.get("terrain", {}) or {}
                 for cell, intensite in cases.items():
@@ -60,67 +67,142 @@ class Evaluateur:
                     if z is None:
                         changement = True
                         self.zones_prioritaires[cell] = {
-                            "type": typ, "intensite": float(intensite),
-                            "vu": self.tick, "score": 0.0}
+                            "type": typ, "intensite": float(intensite), "vu": self.tick}
                     else:
                         z.update(type=typ, intensite=float(intensite), vu=self.tick)
-
+            elif t == "maisons":
+                self.maisons.update(tuple(c) for c in content.get("cases", ()))
             elif t == "feux_disparus":
                 for cell in content.get("cases", ()):
                     if self.zones_prioritaires.pop(tuple(cell), None) is not None:
                         changement = True
-
             elif t == "feu_eteint":
-                cell = tuple(content.get("cell", ()))
-                self._eteintes[cell] = self.tick + DELAI_IGNORE_ETEINT
-                if self.zones_prioritaires.pop(cell, None) is not None:
-                    changement = True
+                cells = content.get("cells") or [content.get("cell", ())]
+                for cell in cells:
+                    cell = tuple(cell)
+                    self._eteintes[cell] = self.tick + P["DELAI_IGNORE_ETEINT"]
+                    if self.zones_prioritaires.pop(cell, None) is not None:
+                        changement = True
 
-        # Péremption : une zone que plus personne ne confirme est oubliée
         for cell in [c for c, z in self.zones_prioritaires.items()
-                     if self.tick - z["vu"] > TTL_ZONE]:
+                     if self.tick - z["vu"] > P["TTL_ZONE"]]:
             del self.zones_prioritaires[cell]
             changement = True
         for cell in [c for c, e in self._eteintes.items() if e <= self.tick]:
             del self._eteintes[cell]
 
-        if (changement or self.tick % PERIODE_ENVOI == 0) and \
+        if (changement or self.tick % P["PERIODE_ENVOI"] == 0) and \
                 (self.zones_prioritaires or self._a_envoye_non_vide):
             self._envoyer_priorites()
 
     # ------------------------------------------------------------
-    def _scorer(self):
+    def _composantes(self):
+        restant = set(self.zones_prioritaires)
+        comps = []
+        while restant:
+            s = restant.pop()
+            comp, pile = {s}, [s]
+            while pile:
+                x, y = pile.pop()
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        n = (x + dx, y + dy)
+                        if n in restant:
+                            restant.discard(n)
+                            comp.add(n)
+                            pile.append(n)
+            comps.append(comp)
+        comps.sort(key=len, reverse=True)
+        return comps
+
+    def _risque_maisons(self, bord):
+        """Menace sur les maisons : proximité x (base + exposition au vent)."""
+        if not self.maisons or not bord:
+            return 0.0
+        (vx, vy), force = self.vent
+        R = P["RAYON_MENACE"]
+        meilleur = 0.0
+        for h in self.maisons:
+            d, near = min((_cheb(c, h), c) for c in bord)
+            if d == 0 or d > R:
+                continue
+            prox = 1.0 - d / R
+            ux, uy = h[0] - near[0], h[1] - near[1]
+            n = math.hypot(ux, uy) or 1.0
+            align = max(0.0, (ux * vx + uy * vy) / n)
+            meilleur = max(meilleur, prox * (P["MENACE_BASE"]
+                           + (1 - P["MENACE_BASE"]) * force * align))
+        return meilleur
+
+    def _info_foyer(self, fid, comp):
         zones = self.zones_prioritaires
-        maisons = [c for c, z in zones.items() if z["type"] == "MAISON"]
-        for (x, y), z in zones.items():
-            if z["type"] == "MAISON":
-                s = SCORE_MAISON + POIDS_INTENSITE * z["intensite"]
-            else:
-                voisins = sum(1 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-                              if (dx or dy) and (x + dx, y + dy) in zones)
-                s = SCORE_FORET + POIDS_INTENSITE * z["intensite"]
-                s += BONUS_FRONT_MAX * (8 - voisins) / 8.0
-                if any(max(abs(mx - x), abs(my - y)) <= RAYON_PROX_MAISON
-                       for mx, my in maisons):
-                    s += BONUS_PROX_MAISON
-            z["score"] = s
+        n = len(comp)
+        intens = sum(zones[c]["intensite"] for c in comp)
+        centre = (int(round(sum(c[0] for c in comp) / n)),
+                  int(round(sum(c[1] for c in comp) / n)))
+        nb_maisons = sum(1 for c in comp if zones[c]["type"] == "MAISON")
+        bord = [c for c in comp if any(
+            (c[0] + dx, c[1] + dy) not in comp
+            for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy)]
+        age = sum(self.tick - zones[c]["vu"] for c in comp) / n
+        confiance = max(P["CONFIANCE_MIN"], 1.0 - age / P["TTL_ZONE"])
+
+        hist = self._hist.setdefault(fid, deque(maxlen=4))
+        hist.append((self.tick, n))
+        croissance = (max(0, n - hist[0][1]) / max(1, hist[0][1])
+                      if len(hist) > 1 else 0.0)
+        risque = self._risque_maisons(bord)
+
+        if nb_maisons:
+            s = P["SCORE_MAISON"] + P["POIDS_MAISONS_FEU"] * (nb_maisons - 1)
+        else:
+            s = P["SCORE_FORET"] + P["POIDS_TAILLE"] * n
+        s += P["POIDS_INTENSITE"] * intens / n
+        s += P["POIDS_MENACE"] * risque + P["POIDS_CROISSANCE"] * min(1.0, croissance)
+        s *= 0.5 + 0.5 * confiance
+
+        besoin = max(1, min(P["MAX_CAMIONS_FOYER"], math.ceil(
+            intens / (P["DEGATS_PAR_TICK"] * P["HORIZON_EXTINCTION"]))))
+        if fid not in self._connus:
+            self._connus.add(fid)
+            self.journal.append(
+                f"t{self.tick}: foyer {fid} créé taille={n} score={s:.0f} "
+                f"risque={risque:.2f} conf={confiance:.2f} besoin={besoin}")
+        return {"id": fid, "centre": centre, "taille": n, "intensite": intens,
+                "score": s, "type": "MAISON" if nb_maisons else "FORET",
+                "cases": sorted(comp)[:P["MAX_CASES_PAR_FOYER"]],
+                "bord": sorted(bord)[:P["MAX_CASES_PAR_FOYER"]],
+                "besoin": besoin, "risque": risque,
+                "croissance": croissance, "confiance": confiance}
+
+    def _construire_foyers(self):
+        prec, utilises, attribues = self._foyers_prec, set(), []
+        for comp in self._composantes():
+            meilleur, mo = None, 0
+            for fid, cells in prec.items():
+                if fid in utilises:
+                    continue
+                o = len(comp & cells)
+                if o > mo:
+                    meilleur, mo = fid, o
+            if meilleur is None:
+                self._cpt_foyer += 1
+                meilleur = f"F{self._cpt_foyer}"
+            utilises.add(meilleur)
+            attribues.append((meilleur, comp))
+        self._foyers_prec = {fid: set(c) for fid, c in attribues}
+        for fid in [f for f in self._hist if f not in self._foyers_prec]:
+            del self._hist[fid]
+        return [self._info_foyer(fid, comp) for fid, comp in attribues]
 
     def _envoyer_priorites(self):
         if not self.bus:
             return
-        self._scorer()
-        top = sorted(
-            [{"cell": k, "score": v["score"], "type": v["type"],
-              "intensite": v["intensite"]}
-             for k, v in self.zones_prioritaires.items()],
-            key=lambda z: (-z["score"], z["cell"])
-        )[:MAX_ZONES_ENVOYEES]
-        self._a_envoye_non_vide = bool(top)
-        # La liste est COMPLÈTE (vide incluse) : le Chef retire ce qui manque.
+        foyers = sorted(self._construire_foyers(),
+                        key=lambda f: (-f["score"], f["id"]))[:P["MAX_FOYERS"]]
+        self.foyers = foyers
+        self._a_envoye_non_vide = bool(foyers)
         self.bus.envoyer({
-            "performative": "INFORM",
-            "sender": self.id,
-            "receiver": self.chef_id,
-            "content": {"type": "priorites", "zones": top},
-            "timestamp": self.tick,
-        })
+            "performative": "INFORM", "sender": self.id, "receiver": self.chef_id,
+            "content": {"type": "priorites", "foyers": foyers},
+            "timestamp": self.tick})

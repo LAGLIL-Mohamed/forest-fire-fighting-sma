@@ -1,57 +1,71 @@
-"""Bus de messages asynchrone : une boîte aux lettres par agent."""
+"""Bus de messages : une boîte par agent, abonnements par type (T4)."""
+from collections import Counter
 
-MAX_PAR_BOITE = 500   # garde-fou : au-delà, on jette les plus anciens
+MAX_PAR_BOITE = 500
 
 
 class MessageBus:
     def __init__(self):
-        self.boites = {}   # id_agent -> liste de messages en attente
+        self.boites = {}
+        self.abonnements = {}          # agent -> None (tout) | set de clés
+        self.compteurs = Counter()     # performative -> nb envoyés
+        self.nb_copies = 0             # copies réellement déposées
 
-    # ------------------------------------------------------------
-    #  Gestion des agents
-    # ------------------------------------------------------------
-    def enregistrer_agent(self, agent_id):
-        """Crée une boîte vide (sans effet si elle existe déjà)."""
+    def enregistrer_agent(self, agent_id, abonnements=None):
         self.boites.setdefault(agent_id, [])
+        self.abonnements[agent_id] = None if abonnements is None else set(abonnements)
 
     def desenregistrer_agent(self, agent_id):
-        """Supprime la boîte d'un agent retiré ou crashé."""
         self.boites.pop(agent_id, None)
+        self.abonnements.pop(agent_id, None)
 
-    # ------------------------------------------------------------
-    #  Envoi
-    # ------------------------------------------------------------
+    def ajouter_abonnements(self, agent_id, cles):
+        s = self.abonnements.get(agent_id)
+        if s is not None:
+            s.update(cles)
+
+    def retirer_abonnements(self, agent_id, cles):
+        s = self.abonnements.get(agent_id)
+        if s is not None:
+            s.difference_update(cles)
+
+    @staticmethod
+    def cle(message):
+        t = (message.get("content") or {}).get("type")
+        perf = message.get("performative", "?")
+        return f"{perf}:{t}" if t else perf
+
     def _deposer(self, agent_id, message):
         boite = self.boites.get(agent_id)
         if boite is None:
-            return                      # destinataire inconnu : message perdu
-        boite.append(message)
+            return
+        boite.append(dict(message))
+        self.nb_copies += 1
         if len(boite) > MAX_PAR_BOITE:
             del boite[:len(boite) - MAX_PAR_BOITE]
 
     def envoyer(self, message):
-        """Distribue un message. receiver == "broadcast" : tous sauf l'émetteur."""
-        destinataire = message.get("receiver", "broadcast")
+        self.compteurs[message.get("performative", "?")] += 1
+        dest = message.get("receiver", "broadcast")
         emetteur = message.get("sender")
-        if destinataire == "broadcast":
-            for agent_id in self.boites:
-                if agent_id != emetteur:
+        if dest == "broadcast":
+            cle = self.cle(message)
+            for agent_id, abo in self.abonnements.items():
+                if agent_id != emetteur and (abo is None or cle in abo):
                     self._deposer(agent_id, message)
         else:
-            self._deposer(destinataire, message)
+            self._deposer(dest, message)
 
     def distribuer_messages(self, messages_sortants):
-        """Injecte la liste retournée par Drone.etape() dans les bonnes boîtes."""
         for msg in messages_sortants:
             self.envoyer(msg)
 
-    # ------------------------------------------------------------
-    #  Réception
-    # ------------------------------------------------------------
     def recevoir(self, agent_id):
-        """Vide et retourne la boîte d'un agent (liste vide si inconnu)."""
         boite = self.boites.get(agent_id)
         if not boite:
             return []
         self.boites[agent_id] = []
         return boite
+
+    def total_messages(self):
+        return sum(self.compteurs.values())

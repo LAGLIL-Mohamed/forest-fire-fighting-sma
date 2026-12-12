@@ -1,173 +1,259 @@
+"""Moteur unique : utilisé par la fenêtre (main.py) et par les scripts sans affichage."""
 import random
 import numpy as np
 
+import config as C
 from environnement import EnvironnementIntelligent
 from message_bus import MessageBus
 from agents.drone import Drone
+from agents.evaluateur import Evaluateur
+from agents.chef_unite import ChefUnite
+from agents.camion import Camion
+from agents.ravitailleur import Ravitailleur
 
-
-QUADRANTS = ["N", "S", "E", "O"]
-SEUIL_FRAIS = 15      # un front vu depuis <= 15 ticks est "frais"
-FENETRE     = 50      # fenêtre glissante des métriques récentes
+DIRECTIONS_VENT = {"N": (0, -1), "S": (0, 1), "O": (-1, 0), "E": (1, 0)}
+OFFSETS_BASE = [(-1, -1), (1, -1), (0, 1), (-1, 1), (1, 1),
+                (0, -1), (-1, 0), (1, 0), (0, 0)]
 
 
 class Simulation:
-    TICKS_PAR_UPDATE_FEU = 3
-
-    def __init__(self, taille=30, nb_drones=4, seed=None, logger=None):
+    def __init__(self, taille=C.TAILLE, equipe=None, scenario="Un foyer",
+                 difficulte="Normal", seed=None, logger=None):
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
-
         self.taille = taille
-        self.env = EnvironnementIntelligent(taille=taille)
+        self.logger = logger
+        self.scenarios = list(C.SCENARIOS)
+        self.scenario_nom = scenario
+        self.difficulte_nom = difficulte
+        self.feux_auto_periode = 0
+        self.chef_actif = True
+        self._equipe_init = dict(equipe or C.EQUIPE_INITIALE)
+
+        self.env = EnvironnementIntelligent(taille, seed)
+        self.appliquer_difficulte(difficulte)
+        self.reinitialiser(scenario)
+
+    # ---------------- (Ré)initialisation ----------------
+    def equipe(self):
+        return {"drones": len(self.drones), "camions": len(self.camions),
+                "ravitailleurs": len(self.ravitailleurs)}
+
+    def reinitialiser(self, scenario=None):
+        equipe = self.equipe() if hasattr(self, "drones") else dict(self._equipe_init)
+        if scenario:
+            self.scenario_nom = scenario
+        self.env.reinitialiser(C.SCENARIOS.get(self.scenario_nom, []))
+
         self.bus = MessageBus()
         self.tick = 0
-        self.logger = logger
+        self.evaluateur = Evaluateur("Evaluateur_1", bus=self.bus, chef_id="Chef_1")
+        self.chef = ChefUnite("Chef_1", bus=self.bus, evaluateur_id="Evaluateur_1")
+        self.drones, self.camions, self.ravitailleurs = [], [], []
+        self._cpt = {"drones": 0, "camions": 0, "ravitailleurs": 0}
+        for type_, n in equipe.items():
+            for _ in range(n):
+                self._ajouter(type_, initial=True)
 
-        self.tick_premier_feu_detecte = None
-        self.ages_front = []
-        self.ages_hors  = []
-        self.pct_front_frais = []
+        self.drones_crashes = 0
+        self.eau_consommee = 0.0
+        self._camion_ticks = 0
+        self._camion_ticks_actifs = 0
+        self._cumul = {"interv": 0, "dist": 0, "cases": 0, "replans": 0}
+        self._episode = False
+        self._t_app = self._t_det = self._t_reac = None
 
-        self._drone_counter = 0
-        self._quadrant_counter = 0
-        self.drones = []
-        for _ in range(nb_drones):
-            self.ajouter_drone()
-
-    # ------------------------------------------------------------
-    #  Quadrants
-    # ------------------------------------------------------------
-    def _centre_quadrant(self, nom):
+    # ---------------- Équipe dynamique ----------------
+    def _centre_quadrant(self, i):
         T = self.taille
-        cx, cy = T // 2, T // 2
-        if nom == "N": return (cx, cy // 2)
-        if nom == "S": return (cx, T - cy // 2 - 1)
-        if nom == "E": return (T - cx // 2 - 1, cy)
-        if nom == "O": return (cx // 2, cy)
-        return (cx, cy)
+        q = T // 4
+        return [(q, q), (T - 1 - q, q), (q, T - 1 - q), (T - 1 - q, T - 1 - q)][i % 4]
 
-    def _position_depart(self, nom):
-        T = self.taille
-        cx, cy = T // 2, T // 2
-        if nom == "N": return (cx, T - 2)
-        if nom == "S": return (cx, 1)
-        if nom == "E": return (1, cy)
-        if nom == "O": return (T - 2, cy)
-        return (cx, cy)
+    def _ajouter(self, type_, initial=False):
+        i = self._cpt[type_]
+        self._cpt[type_] += 1
+        bx, by = self.env.base_centre
+        if type_ == "drones":
+            centre = self._centre_quadrant(i)
+            depart_quadrant = initial and i < 4
+            x, y = centre if depart_quadrant else (bx, by)
+            self.drones.append(Drone(f"Drone_{i + 1}", x, y, self.taille, centre,
+                                     self.env.base_centre, self.bus,
+                                     utiliser_quadrant=depart_quadrant))
+        elif type_ == "camions":
+            ox, oy = OFFSETS_BASE[i % len(OFFSETS_BASE)]
+            self.camions.append(Camion(f"Camion_{i + 1}", bx + ox, by + oy, self.taille,
+                                       self.env.base_centre, self.bus,
+                                       lac_position=C.LAC_POS))
+        elif type_ == "ravitailleurs":
+            self.ravitailleurs.append(Ravitailleur(f"Rav_{i + 1}", bx, by, self.taille,
+                                                   C.LAC_POS, self.bus))
 
-    # ------------------------------------------------------------
-    #  Spawn / retrait
-    # ------------------------------------------------------------
-    def ajouter_drone(self):
-        self._drone_counter += 1
-        nom = QUADRANTS[self._quadrant_counter % 4]
-        self._quadrant_counter += 1
-        x, y = self._position_depart(nom)
-        centre = self._centre_quadrant(nom)
-        drone = Drone(
-            f"Drone_{self._drone_counter}", x, y, self.taille,
-            quadrant_centre=centre,
-            base_position=self.env.base_centre,
-            bus=self.bus,
-        )
-        self.drones.append(drone)
+    def _retirer(self, type_):
+        liste = getattr(self, type_)
+        if not liste:
+            return
+        agent = liste[-1]
+        if type_ == "camions":
+            libres = [c for c in liste if c.etat == "DISPONIBLE"]
+            if libres:
+                agent = libres[-1]
+            self._cumul["interv"] += agent.ticks_intervention
+            self._cumul["dist"] += agent.distance_parcourue
+            self._cumul["cases"] += agent.nb_cases_eteintes
+            self._cumul["replans"] += agent.nb_replans
+        liste.remove(agent)
+        self._desinscrire(agent.id)
 
-    def supprimer_drone(self):
-        if len(self.drones) > 1:
-            self.drones.pop()
+    def _desinscrire(self, agent_id):
+        self.bus.desenregistrer_agent(agent_id)
+        self.chef.agent_retire(agent_id)
 
-    # ------------------------------------------------------------
-    #  Tick logique
-    # ------------------------------------------------------------
+    def modifier_equipe(self, type_, delta):
+        lo, hi = C.LIMITES[type_]
+        n = len(getattr(self, type_))
+        if delta > 0 and n < hi:
+            self._ajouter(type_)
+            return True
+        if delta < 0 and n > lo:
+            self._retirer(type_)
+            return True
+        return False
+
+    def basculer_chef(self):
+        """Scénario « perte du Chef » : les camions passent en mode autonome."""
+        self.chef_actif = not self.chef_actif
+
+    # ---------------- Difficulté ----------------
+    def appliquer_difficulte(self, nom):
+        p = C.DIFFICULTES[nom]
+        env = self.env
+        env.vent_force = p["vent_force"]
+        env.niveau_humidite = p["humidite"]
+        env.propagation = p["propagation"]
+        env.initialiser_humidite()
+        self.feux_auto_periode = p["feux_auto"]
+        self.difficulte_nom = nom
+
+    def regler(self, nom, sens):
+        env = self.env
+        if nom == "vent":
+            env.vent_force = round(min(1.0, max(0.0, env.vent_force + 0.1 * sens)), 2)
+        elif nom == "hum":
+            env.niveau_humidite = round(min(0.8, max(0.0, env.niveau_humidite + 0.05 * sens)), 2)
+            env.initialiser_humidite()
+        elif nom == "prop":
+            env.propagation = round(min(4.0, max(0.2, env.propagation + 0.2 * sens)), 1)
+        elif nom == "auto":
+            choix = C.FEUX_AUTO_CHOIX
+            i = choix.index(self.feux_auto_periode) if self.feux_auto_periode in choix else 0
+            self.feux_auto_periode = choix[max(0, min(len(choix) - 1, i + sens))]
+        self.difficulte_nom = "Perso"
+
+    def basculer_pluie(self):
+        self.env.pluie = not self.env.pluie
+
+    def definir_vent(self, code):
+        if code in DIRECTIONS_VENT:
+            self.env.vent_dir = DIRECTIONS_VENT[code]
+
+    # ---------------- Tick ----------------
     def step(self):
         self.tick += 1
-        if self.tick % self.TICKS_PAR_UPDATE_FEU == 0:
-            self.env.mettre_a_jour()
+        env = self.env
+        if self.tick % C.FEU_TICKS_PAR_MAJ == 0:
+            env.mettre_a_jour()
+        if self.feux_auto_periode and self.tick % self.feux_auto_periode == 0:
+            env.ajouter_feu_aleatoire()
 
-        for drone in self.drones:
-            for msg in drone.etape(self.env):
-                self.bus.envoyer(msg)
+        for d in list(self.drones):
+            self.bus.distribuer_messages(d.etape(env))
+        for d in [d for d in self.drones if d.etat == "CRASH"]:
+            self.drones.remove(d)
+            self._desinscrire(d.id)
+            self.drones_crashes += 1
 
-        self.drones = [d for d in self.drones if d.etat != "CRASH"]
+        self.evaluateur.etape(env, self.bus.recevoir(self.evaluateur.id))
+        if self.chef_actif:
+            self.bus.distribuer_messages(self.chef.etape())
+        else:
+            self.bus.recevoir(self.chef.id)             # boîte vidée, aucune décision
 
-        if self.tick_premier_feu_detecte is None:
-            if any((d.carte.feu_connu > 0).any() for d in self.drones):
-                self.tick_premier_feu_detecte = self.tick
+        for c in self.camions:
+            avant = c.eau
+            self.bus.distribuer_messages(c.etape(env))
+            if c.eau < avant:
+                self.eau_consommee += avant - c.eau
+            self._camion_ticks += 1
+            if c.etat != "DISPONIBLE":
+                self._camion_ticks_actifs += 1
 
-        self._mesurer_ages()
+        for r in self.ravitailleurs:
+            self.bus.distribuer_messages(r.etape(env))
 
-        if self.logger is not None and self.tick % self.TICKS_PAR_UPDATE_FEU == 0:
-            self._log_tick()
-
-    def _log_tick(self):
-        cases = int((self.env.feu_intensite > 0).sum())
-        tot   = float(self.env.feu_intensite.sum())
-        info_feu = f"{cases} cases en feu (intensité totale: {tot:.0f})"
-        info_drones = [d.get_log_info() for d in self.drones]
-        self.logger.log_tick(self.tick, info_feu, info_drones, len(self.drones))
-
-    def _mesurer_ages(self):
-        """Mesure d'observateur externe (min des âges sur tous les drones).
-        Ne doit JAMAIS être utilisée par les drones eux-mêmes."""
-        feu_terrain = self.env.feu_intensite > 0
-        front_terrain = np.zeros_like(feu_terrain)
-        T = self.taille
-        for y, x in np.argwhere(feu_terrain):
-            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-                ny, nx = y + dy, x + dx
-                if 0 <= ny < T and 0 <= nx < T:
-                    if self.env.type_terrain[ny, nx] in (1, 2) and not feu_terrain[ny, nx]:
-                        front_terrain[y, x] = True
-                        break
-
-        ages_front, ages_hors = [], []
-        for y in range(T):
-            for x in range(T):
-                if front_terrain[y, x]:
-                    cat = ages_front
-                elif feu_terrain[y, x] or self.env.type_terrain[y, x] in (1, 2):
-                    cat = ages_hors
-                else:
-                    continue
-                vals = [self.tick - d.carte.derniere_visite[y, x]
-                        for d in self.drones if d.carte.derniere_visite[y, x] >= 0]
-                if vals:
-                    cat.append(min(vals))
-
-        if ages_front:
-            self.ages_front.append(sum(ages_front) / len(ages_front))
-            self.pct_front_frais.append(
-                100.0 * sum(1 for a in ages_front if a <= SEUIL_FRAIS)
-                / len(ages_front))
-        if ages_hors:
-            self.ages_hors.append(sum(ages_hors) / len(ages_hors))
+        self._maj_metriques()
+        if self.logger is not None and self.tick % C.LOG_PERIODE == 0:
+            self._log()
 
     def run(self, n):
         for _ in range(n):
             self.step()
 
-    @staticmethod
-    def _moy(liste, n=None):
-        if not liste:
-            return None
-        v = liste[-n:] if n else liste
-        return sum(v) / len(v)
+    # ---------------- Métriques ----------------
+    def _maj_metriques(self):
+        feu = int((self.env.feu_intensite > 0).sum())
+        if feu > 0 and not self._episode:
+            self._episode = True
+            self._t_app, self._t_det, self._t_reac = self.tick, None, None
+        if feu == 0:
+            self._episode = False
+        if self._episode:
+            if self._t_det is None and any((d.carte.feu_connu > 0).any() for d in self.drones):
+                self._t_det = self.tick
+            if self._t_reac is None and any(c.etat == "INTERVENTION" for c in self.camions):
+                self._t_reac = self.tick
 
     def stats(self):
+        env = self.env
+        feu = int((env.feu_intensite > 0).sum())
+        flam = int(np.isin(env.type_terrain, (1, 2)).sum())
+        det = (self._t_det - self._t_app) if (self._t_det and self._t_app) else None
+        reac = (self._t_reac - self._t_det) if (self._t_reac and self._t_det) else None
+        occ = (100.0 * self._camion_ticks_actifs / self._camion_ticks
+               if self._camion_ticks else 0.0)
+        batt = (sum(d.batterie for d in self.drones) / len(self.drones)
+                if self.drones else 0.0)
+        cu = self._cumul
         return {
             "tick": self.tick,
-            "nb_drones": len(self.drones),
-            "feu_cases": int((self.env.feu_intensite > 0).sum()),
-            "maisons_restantes": int((self.env.type_terrain == 2).sum()),
-            "premier_feu_detecte": self.tick_premier_feu_detecte,
-            # moyenne sur tout l'historique (compatibilité avec la vue)
-            "age_moyen_front": self._moy(self.ages_front),
-            "age_moyen_hors_front": self._moy(self.ages_hors),
-            # métriques d'émergence (fenêtre glissante)
-            "age_front_recent": self._moy(self.ages_front, FENETRE),
-            "pct_front_frais": self._moy(self.pct_front_frais, FENETRE),
-            "nb_batterie_basse": sum(1 for d in self.drones
-                                     if d.batterie < 30),
+            "feu_cases": feu,
+            "cases_brulees": env.flammable_initial - flam,
+            "surface_sauvee_pct": 100.0 * flam / max(1, env.flammable_initial),
+            "maisons_restantes": int((env.type_terrain == 2).sum()),
+            "maisons_initiales": env.maisons_initial,
+            "delai_detection": det,
+            "delai_reaction": reac,
+            "eau_consommee": self.eau_consommee,
+            "eau_livree": sum(r.eau_livree for r in self.ravitailleurs),
+            "occupation_camions": occ,
+            "temps_intervention": cu["interv"] + sum(c.ticks_intervention for c in self.camions),
+            "distance_camions": cu["dist"] + sum(c.distance_parcourue for c in self.camions),
+            "cases_eteintes": cu["cases"] + sum(c.nb_cases_eteintes for c in self.camions),
+            "replans": cu["replans"] + sum(c.nb_replans for c in self.camions),
+            "messages": self.bus.total_messages(),
+            "messages_par_tick": self.bus.total_messages() / max(1, self.tick),
+            "copies_messages": self.bus.nb_copies,
+            "compteurs_perf": dict(self.bus.compteurs),     # ACCEPT/REFUSE (D6)
+            "drones_crashes": self.drones_crashes,
+            "batterie_moyenne": batt,
         }
+
+    def _log(self):
+        env = self.env
+        cases = int((env.feu_intensite > 0).sum())
+        info_feu = f"{cases} cases en feu (intensité totale: {float(env.feu_intensite.sum()):.0f})"
+        lignes = [a.get_log_info() for a in
+                  (*self.drones, *self.camions, *self.ravitailleurs)]
+        lignes.append(self.chef.get_log_info())
+        self.logger.log_tick(self.tick, info_feu, lignes, len(self.drones))

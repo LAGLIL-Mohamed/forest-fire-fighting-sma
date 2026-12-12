@@ -1,10 +1,4 @@
-"""Navigation locale partagée (Camion, Ravitailleur).
-
-- MemoireLocale : ce que l'agent a lui-même perçu (terrain, feux récents).
-- prochain_pas  : A* 8 directions sur la carte CONNUE. Les cases jamais vues
-                  sont considérées libres (optimisme) ; l'agent replanifie à
-                  chaque tick dès qu'il découvre un obstacle.
-"""
+"""Navigation locale partagée (Camion, Ravitailleur) : mémoire + A*."""
 import heapq
 import itertools
 
@@ -17,11 +11,11 @@ def cheb(a, b):
 
 
 class MemoireLocale:
-    DUREE_MEMOIRE_FEU = 4      # un feu vu il y a plus longtemps n'est plus un obstacle sûr
+    DUREE_MEMOIRE_FEU = 4
 
     def __init__(self):
-        self.terrain = {}      # (x, y) -> type de terrain
-        self.feux = {}         # (x, y) -> dernier tick où on y a vu du feu
+        self.terrain = {}
+        self.feux = {}
 
     def maj(self, perception, tick):
         feux = perception["feux"]
@@ -38,26 +32,35 @@ class MemoireLocale:
                  if tick - t <= self.DUREE_MEMOIRE_FEU)
         return b
 
+    def zone_securite(self, tick, rayon=2):
+        """Cases proches d'un feu récent (R7) : évitées si possible."""
+        z = set()
+        for (x, y), t in self.feux.items():
+            if tick - t <= self.DUREE_MEMOIRE_FEU:
+                for dx in range(-rayon, rayon + 1):
+                    for dy in range(-rayon, rayon + 1):
+                        z.add((x + dx, y + dy))
+        return z
 
-def prochain_pas(depart, cible, taille, bloquees, portee=0, max_noeuds=3000):
-    """Prochaine case sur le meilleur chemin vers 'cible' (on s'arrête dès
-    qu'on est à distance de Chebyshev <= portee). Retourne None si on est déjà
-    arrivé ou si on ne peut plus se rapprocher. Si le but est inaccessible,
-    on va vers la case atteignable la plus proche."""
+
+def prochain_pas(depart, cible, taille, bloquees, portee=0, max_noeuds=3000,
+                 penalisees=None, penalite=3):
+    """A* 8 directions. `penalisees` : cases franchissables mais coûteuses
+    (autres camions, zone de sécurité). None si arrivé ou bloqué."""
     if cheb(depart, cible) <= portee:
         return None
+    penalisees = penalisees or ()
 
     def h(c):
         return max(0, cheb(c, cible) - portee)
 
-    compteur = itertools.count()
-    ouverts = [(h(depart), 0, next(compteur), depart)]
+    cpt = itertools.count()
+    ouverts = [(h(depart), 0, next(cpt), depart)]
     g = {depart: 0}
     parent = {}
     ferme = set()
     meilleur, meilleur_cle = depart, (h(depart), 0)
-    but = None
-    n = 0
+    but, n = None, 0
 
     while ouverts and n < max_noeuds:
         _, gc, _, cur = heapq.heappop(ouverts)
@@ -77,11 +80,11 @@ def prochain_pas(depart, cible, taille, bloquees, portee=0, max_noeuds=3000):
                 continue
             if nxt in bloquees or nxt in ferme:
                 continue
-            ng = gc + 1
+            ng = gc + 1 + (penalite if nxt in penalisees else 0)
             if ng < g.get(nxt, 10 ** 9):
                 g[nxt] = ng
                 parent[nxt] = cur
-                heapq.heappush(ouverts, (ng + h(nxt), ng, next(compteur), nxt))
+                heapq.heappush(ouverts, (ng + h(nxt), ng, next(cpt), nxt))
 
     arrivee = but if but is not None else meilleur
     if arrivee == depart:
