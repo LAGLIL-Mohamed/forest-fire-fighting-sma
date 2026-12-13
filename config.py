@@ -53,6 +53,8 @@ EVAL = {
     "MAX_FOYERS": 20, "MAX_CASES_PAR_FOYER": 120,
     "CONFIANCE_MIN": 0.3,           # plancher du facteur de confiance (âge de l'info)
     "DEGATS_PAR_TICK": 20.0, "HORIZON_EXTINCTION": 15, "MAX_CAMIONS_FOYER": 4,
+    "SEUIL_ALERTE": 0.25,      # risque pour les maisons à partir duquel les camions sont alertés
+    "MAX_ALERTES": 3,          # nb de foyers menaçants alertés à la fois
 }
 
 CHEF = {

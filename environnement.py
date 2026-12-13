@@ -7,7 +7,9 @@ Modèle de feu (plus réaliste) :
 - propagation 8 directions (diagonales atténuées), vent, relief (le feu monte vite) ;
 - le feu assèche les cases voisines (préchauffage) ;
 - escarbilles : le vent fort peut porter des braises à 2-4 cases ;
-- la pluie réduit l'intensité et la consommation.
+- la pluie réduit l'intensité et la consommation ;
+- coupe-feu humide : un arrosage préventif mouille des cases non brûlantes, ce qui
+  réduit la contagion vers elles jusqu'à évaporation.
 """
 import numpy as np
 
@@ -26,6 +28,11 @@ PROBA_ESCARBILLE   = 0.02     # x force du vent, par case intense et par tick
 SECHAGE_PRECHAUFFE = 0.003    # humidité perdue par tick près d'un feu intense
 HUMIDITE_MIN       = 0.02
 FORCE_PENTE        = 10.0     # sensibilité de la propagation au relief
+
+# ---------- Coupe-feu humide (arrosage préventif) ----------
+DECROISSANCE_MOUILLE = 0.015  # évaporation de la mouille par tick
+MOUILLE_MAX          = 0.9    # un coupe-feu ne protège jamais à 100 %
+MOUILLE_PAR_JET      = 0.6    # mouille ajoutée par un jet préventif
 
 DIRS_CARDINALES = ((0, -1), (0, 1), (-1, 0), (1, 0))
 DIRS_DIAGONALES = ((1, -1), (-1, -1), (1, 1), (-1, 1))
@@ -80,6 +87,7 @@ class EnvironnementIntelligent:
         self.carburant_max = self.carburant.copy()
 
         self.feu_intensite = np.zeros((t, t), dtype=float)
+        self.mouille = np.zeros((t, t), dtype=float)   # coupe-feu humide
 
         self.flammable_initial = int(np.isin(self.type_terrain, (1, 2)).sum())
         self.maisons_initial   = int((self.type_terrain == 2).sum())
@@ -132,6 +140,22 @@ class EnvironnementIntelligent:
                         and self.type_terrain[ny, nx] in (1, 2)):
                     self.humidite[ny, nx] = min(0.95, self.humidite[ny, nx] + 0.05)
         return float(self.feu_intensite[y, x])
+
+    def arroser_preventif(self, x, y, quantite=1.0):
+        """Mouille la case (x, y) et ses 8 voisines non brûlantes : la contagion
+        vers ces cases est réduite tant que la mouille ne s'est pas évaporée.
+        Retourne le nombre de cases mouillées."""
+        n = 0
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                nx, ny = x + dx, y + dy
+                if (0 <= nx < self.taille and 0 <= ny < self.taille
+                        and self.type_terrain[ny, nx] in (1, 2)
+                        and self.feu_intensite[ny, nx] == 0):
+                    self.mouille[ny, nx] = min(MOUILLE_MAX,
+                                               self.mouille[ny, nx] + MOUILLE_PAR_JET * quantite)
+                    n += 1
+        return n
 
     # ------------------------------------------------------------
     #  Perception locale (utilisée par tous les agents)
@@ -188,6 +212,10 @@ class EnvironnementIntelligent:
     #  Évolution du feu (un tick)
     # ------------------------------------------------------------
     def mettre_a_jour(self):
+        # Évaporation du coupe-feu humide
+        if self.mouille.any():
+            self.mouille = np.maximum(0.0, self.mouille - DECROISSANCE_MOUILLE)
+
         T = self.taille
         feu = self.feu_intensite
         actif = feu > 0
@@ -227,12 +255,15 @@ class EnvironnementIntelligent:
             self.humidite[zone] = np.maximum(HUMIDITE_MIN,
                                              self.humidite[zone] - SECHAGE_PRECHAUFFE)
 
-            # 4. Contagion aux 8 voisins
+            # 4. Contagion aux 8 voisins (réduite par le coupe-feu humide)
             inflam = flam & (self.carburant > 0)
             for dx, dy in DIRS_CARDINALES + DIRS_DIAGONALES:
                 cible = self._decaler(source, dx, dy) & inflam & (nouveau == 0)
                 if cible.any():
-                    tirage = self.rng.random((T, T)) < self._proba_dir(dx, dy)
+                    proba = self._proba_dir(dx, dy)
+                    if self.mouille.any():
+                        proba = proba * (1.0 - self.mouille)
+                    tirage = self.rng.random((T, T)) < proba
                     nouveau[cible & tirage] = INTENSITE_ALLUMAGE
 
             # 5. Escarbilles : braises portées par le vent à 2-4 cases
@@ -243,7 +274,9 @@ class EnvironnementIntelligent:
                         d = int(self.rng.integers(2, 5))
                         nx, ny = x + vx * d, y + vy * d
                         if (0 <= nx < T and 0 <= ny < T and flam[ny, nx]
-                                and self.carburant[ny, nx] > 0 and nouveau[ny, nx] == 0):
+                                and self.carburant[ny, nx] > 0 and nouveau[ny, nx] == 0
+                                and (self.mouille[ny, nx] == 0
+                                     or self.rng.random() >= self.mouille[ny, nx])):
                             nouveau[ny, nx] = INTENSITE_ALLUMAGE
 
         # 6. Pluie : humidifie et affaiblit les feux

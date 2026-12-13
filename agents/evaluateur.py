@@ -116,12 +116,12 @@ class Evaluateur:
         return comps
 
     def _risque_maisons(self, bord):
-        """Menace sur les maisons : proximité x (base + exposition au vent)."""
+        """Menace sur les maisons : (risque, maison la plus menacée)."""
         if not self.maisons or not bord:
-            return 0.0
+            return 0.0, None
         (vx, vy), force = self.vent
         R = P["RAYON_MENACE"]
-        meilleur = 0.0
+        meilleur, maison = 0.0, None
         for h in self.maisons:
             d, near = min((_cheb(c, h), c) for c in bord)
             if d == 0 or d > R:
@@ -130,10 +130,11 @@ class Evaluateur:
             ux, uy = h[0] - near[0], h[1] - near[1]
             n = math.hypot(ux, uy) or 1.0
             align = max(0.0, (ux * vx + uy * vy) / n)
-            meilleur = max(meilleur, prox * (P["MENACE_BASE"]
-                           + (1 - P["MENACE_BASE"]) * force * align))
-        return meilleur
-
+            r = prox * (P["MENACE_BASE"] + (1 - P["MENACE_BASE"]) * force * align)
+            if r > meilleur:
+                meilleur, maison = r, h
+        return meilleur, maison
+    
     def _info_foyer(self, fid, comp):
         zones = self.zones_prioritaires
         n = len(comp)
@@ -151,7 +152,7 @@ class Evaluateur:
         hist.append((self.tick, n))
         croissance = (max(0, n - hist[0][1]) / max(1, hist[0][1])
                       if len(hist) > 1 else 0.0)
-        risque = self._risque_maisons(bord)
+        risque, maison = self._risque_maisons(bord)
 
         if nb_maisons:
             s = P["SCORE_MAISON"] + P["POIDS_MAISONS_FEU"] * (nb_maisons - 1)
@@ -172,7 +173,7 @@ class Evaluateur:
                 "score": s, "type": "MAISON" if nb_maisons else "FORET",
                 "cases": sorted(comp)[:P["MAX_CASES_PAR_FOYER"]],
                 "bord": sorted(bord)[:P["MAX_CASES_PAR_FOYER"]],
-                "besoin": besoin, "risque": risque,
+                "besoin": besoin, "risque": risque, "maison": maison,
                 "croissance": croissance, "confiance": confiance}
 
     def _construire_foyers(self):
@@ -206,3 +207,13 @@ class Evaluateur:
             "performative": "INFORM", "sender": self.id, "receiver": self.chef_id,
             "content": {"type": "priorites", "foyers": foyers},
             "timestamp": self.tick})
+        menaces = sorted((f for f in foyers if f["risque"] >= P["SEUIL_ALERTE"]),
+                key=lambda f: -f["risque"])[:P["MAX_ALERTES"]]
+        for f in menaces:
+            self.bus.envoyer({
+                "performative": "INFORM", "sender": self.id, "receiver": "broadcast",
+                "content": {"type": "alerte_maison", "foyer": f["id"], "centre": f["centre"],
+                            "cases": f["cases"], "bord": f["bord"][:40],
+                            "besoin": f["besoin"], "risque": f["risque"],
+                            "maison": f["maison"]},
+                "timestamp": self.tick})

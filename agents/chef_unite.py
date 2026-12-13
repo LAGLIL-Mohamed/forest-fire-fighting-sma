@@ -1,249 +1,254 @@
-from collections import defaultdict
+"""Chef d'unité : Contract Net par FOYER. Ne dépend d'aucun effectif (E5-bis) :
+appel d'offres selon le besoin des foyers, offres libres, réaffectation si
+un foyer critique reste sans offre. Accepte aussi les missions spontanées."""
+from collections import defaultdict, deque
 
+import config as C
 
-# ---------- Paramètres ----------
-DELAI_COLLECTE_OFFRES = 2
-SCORE_MIN_ALERTE      = {"FORET": 10, "MAISON": 100}
-SCORE_MIN_DEFAUT      = 10
-
-PERIODE_RELANCE     = 5
-DELAI_ZONE_TERMINEE = 15
-DELAI_MAX_MISSION   = 150
-MAX_ABANDONS_ZONE   = 3
-DELAI_QUARANTAINE   = 60
-DELAI_BLACKLIST     = 60
-
-SLOTS_INITIAUX      = 3        # CFP simultanés tant qu'on ne connaît pas les camions
+P = C.CHEF
 
 
 class ChefUnite:
-    """Stratège : ne se déplace pas. Reçoit les priorités de l'Évaluateur et
-    attribue les missions par Contract Net (CFP -> PROPOSE -> ACCEPT/REJECT).
-    Il découvre les camions par leurs réponses et limite le nombre de CFP
-    ouverts à ce que la flotte peut absorber (moins de bruit sur le bus)."""
-
     def __init__(self, chef_id="Chef_1", bus=None, evaluateur_id="Evaluateur_1"):
-        self.id  = chef_id
+        self.id = chef_id
         self.bus = bus
         self.evaluateur_id = evaluateur_id
         if self.bus is not None:
-            self.bus.enregistrer_agent(self.id)
+            self.bus.enregistrer_agent(self.id, ())
         self.tick = 0
 
-        self.priorites        = {}
-        self.missions_actives = {}
-        self.agents_assignes  = {}
-        self.zones_terminees  = {}
+        self.priorites = {}            # fid -> info foyer
+        self.missions_actives = {}     # fid -> {tick_debut, offres, n}
+        self.agents_assignes = {}      # fid -> set(camions)
         self.messages_sortants = []
-        self.camions_connus   = set()   # appris via PROPOSE / REFUSE
 
-        self._derniere_cfp   = {}
-        self._tick_assign    = {}
-        self._abandons       = defaultdict(int)
-        self._blacklist      = {}
-        self._quarantaine    = {}
-
+        self._derniere_cfp = {}
+        self._tick_assign = {}
+        self._abandons = defaultdict(int)
+        self._blacklist = {}
+        self._quarantaine = {}
+        self._derniere_reaff = {}
+        self._sans_offre = {}          # fid -> tick d'un CFP resté sans gagnant
         self.nb_cfp = defaultdict(int)
         self.nb_abandons = 0
+        self.journal = deque(maxlen=300)
 
-    # ================================================================
+    def _log(self, txt):
+        self.journal.append(f"t{self.tick}: {txt}")
+
     def etape(self):
         self.tick += 1
         self._lire_messages()
         self._purger()
+        if self.tick % P["PERIODE_PING"] == 0:
+            self._envoyer("INFORM", "broadcast", {"type": "chef_ping"})
+        if self.tick % P["PERIODE_REEVAL"] == 0:
+            self._reaffecter()
         self._lancer_cfp()
         self._attribuer_missions()
+        if self.tick % P["PERIODE_FOYER_MAJ"] == 0:
+            self._diffuser_foyers()
         msgs, self.messages_sortants = self.messages_sortants, []
         return msgs
 
-    # ================================================================
-    #  Réception
-    # ================================================================
+    # ---------------- Réception ----------------
     def _lire_messages(self):
         if self.bus is None:
             return
         for msg in self.bus.recevoir(self.id):
-            perf    = msg.get("performative")
+            perf = msg.get("performative")
             content = msg.get("content", {}) or {}
-            sender  = msg.get("sender")
+            sender = msg.get("sender")
             if perf == "INFORM":
                 t = content.get("type")
                 if t == "priorites":
-                    self._maj_priorites(content.get("zones", {}))
-                elif t == "feu_eteint":
-                    self._zone_eteinte(tuple(content.get("cell", ())))
+                    self._maj_priorites(content.get("foyers", ()))
+                elif t == "feu_eteint" and self.evaluateur_id:
+                    self._envoyer("INFORM", self.evaluateur_id, {
+                        "type": "feu_eteint",
+                        "cells": content.get("cells") or [content.get("cell", ())]})
+                elif t == "libre":
+                    self._liberer(content.get("foyer"), sender)
+                elif t == "mission_spontanee":      # un camion s'est engagé seul
+                    fid = content.get("foyer")
+                    self.agents_assignes.setdefault(fid, set()).add(sender)
+                    self._tick_assign[(fid, sender)] = self.tick
+                    self._log(f"{sender} volontaire sur {fid}")
+                elif t == "feu_signale":
+                    self._log(f"{sender} autonome signale {content.get('cell')}")
             elif perf == "PROPOSE":
-                self.camions_connus.add(sender)
                 self._recevoir_offre(sender, content)
             elif perf == "REFUSE":
-                self.camions_connus.add(sender)
                 self._recevoir_refus(sender, content)
 
-    def _maj_priorites(self, zones):
-        """L'Évaluateur envoie la liste COMPLÈTE : une zone absente ne brûle
-        plus. On la retire et on annule son CFP en cours."""
-        if isinstance(zones, (list, tuple)):
-            zones = {tuple(z["cell"]): z for z in zones}
-        nouvelles = {}
-        for cell, info in zones.items():
-            nouvelles[tuple(cell)] = {"score": info.get("score", 0),
-                                      "type":  info.get("type", "FORET")}
-        for cell in list(self.priorites):
-            if cell not in nouvelles:
-                self._annuler_mission(cell)
+    def _maj_priorites(self, foyers):
+        nouvelles = {f["id"]: f for f in foyers}
+        for fid in list(self.priorites):
+            if fid not in nouvelles:
+                self._annuler_mission(fid)
+                self._log(f"foyer {fid} disparu")
         self.priorites = nouvelles
 
     def _recevoir_offre(self, sender, content):
-        cell = tuple(content.get("cell", ()))
-        mission = self.missions_actives.get(cell)
-        if mission is None:
-            self._envoyer("REJECT-PROPOSAL", sender, {"cell": cell})
+        fid = content.get("foyer")
+        m = self.missions_actives.get(fid)
+        if m is None:
+            self._envoyer("REJECT-PROPOSAL", sender, {"foyer": fid})
             return
-        if any(o["agent"] == sender for o in mission["offres"]):
+        if any(o["agent"] == sender for o in m["offres"]):
             return
-        distance = content.get("distance", 10 ** 6)
-        mission["offres"].append({
-            "agent": sender,
-            "distance": distance,
-            # coût calculé par le camion lui-même (distance + état du réservoir)
-            "cout": content.get("cout", distance),
-            "eau": content.get("eau", 0.0)})
+        d = content.get("distance", 10 ** 6)
+        m["offres"].append({"agent": sender, "distance": d,
+                            "cout": content.get("cout", d),
+                            "eau": content.get("eau", 0.0)})
 
     def _recevoir_refus(self, sender, content):
-        cell = tuple(content.get("cell", ()))
-        if self.agents_assignes.get(cell) != sender:
+        fid = content.get("foyer")
+        if sender not in self.agents_assignes.get(fid, ()):
             return
-        raison = content.get("raison", "")
-        del self.agents_assignes[cell]
-        self._tick_assign.pop(cell, None)
-        self._derniere_cfp.pop(cell, None)
+        self._liberer(fid, sender)
         self.nb_abandons += 1
-        if raison == "Inatteignable":
-            self._blacklist[(cell, sender)] = self.tick + DELAI_BLACKLIST
-            self._abandons[cell] += 1
-            if self._abandons[cell] >= MAX_ABANDONS_ZONE:
-                self._quarantaine[cell] = self.tick + DELAI_QUARANTAINE
-                self._abandons[cell] = 0
+        if content.get("raison") == "Inatteignable":
+            self._blacklist[(fid, sender)] = self.tick + P["DELAI_BLACKLIST"]
+            self._abandons[fid] += 1
+            if self._abandons[fid] >= P["MAX_ABANDONS_FOYER"]:
+                self._quarantaine[fid] = self.tick + P["DELAI_QUARANTAINE"]
+                self._abandons[fid] = 0
+                self._log(f"foyer {fid} en quarantaine (inatteignable)")
 
-    def _zone_eteinte(self, cell):
-        if len(cell) != 2:
-            return
-        self.zones_terminees[cell] = self.tick
-        self.agents_assignes.pop(cell, None)
-        self._tick_assign.pop(cell, None)
-        self._abandons.pop(cell, None)
-        self.priorites.pop(cell, None)
-        self._annuler_mission(cell)
-        if self.evaluateur_id:
-            self._envoyer("INFORM", self.evaluateur_id,
-                          {"type": "feu_eteint", "cell": cell})
+    def _liberer(self, fid, agent):
+        s = self.agents_assignes.get(fid)
+        if s is not None:
+            s.discard(agent)
+            if not s:
+                del self.agents_assignes[fid]
+        self._tick_assign.pop((fid, agent), None)
 
     def agent_retire(self, agent_id):
-        """Un agent a disparu : on libère ses zones."""
-        self.camions_connus.discard(agent_id)
-        for cell in [c for c, a in self.agents_assignes.items() if a == agent_id]:
-            del self.agents_assignes[cell]
-            self._tick_assign.pop(cell, None)
-            self._derniere_cfp.pop(cell, None)
+        for fid in list(self.agents_assignes):
+            self._liberer(fid, agent_id)
         for m in self.missions_actives.values():
             m["offres"] = [o for o in m["offres"] if o["agent"] != agent_id]
 
-    def _annuler_mission(self, cell):
-        mission = self.missions_actives.pop(cell, None)
-        if mission:
-            for o in mission["offres"]:
-                self._envoyer("REJECT-PROPOSAL", o["agent"], {"cell": cell})
+    def _annuler_mission(self, fid):
+        m = self.missions_actives.pop(fid, None)
+        if m:
+            for o in m["offres"]:
+                self._envoyer("REJECT-PROPOSAL", o["agent"], {"foyer": fid})
 
-    # ================================================================
-    #  Entretien
-    # ================================================================
+    # ---------------- Entretien ----------------
+    def _occupes(self):
+        return set().union(*self.agents_assignes.values()) if self.agents_assignes else set()
+
     def _purger(self):
-        for cell in [c for c, t in self.zones_terminees.items()
-                     if self.tick - t >= DELAI_ZONE_TERMINEE]:
-            del self.zones_terminees[cell]
-        for cell in [c for c, e in self._quarantaine.items() if self.tick >= e]:
-            del self._quarantaine[cell]
+        for c in [c for c, e in self._quarantaine.items() if self.tick >= e]:
+            del self._quarantaine[c]
         for k in [k for k, e in self._blacklist.items() if self.tick >= e]:
             del self._blacklist[k]
-        for cell in [c for c, t in self._tick_assign.items()
-                     if self.tick - t >= DELAI_MAX_MISSION]:
-            self.agents_assignes.pop(cell, None)
-            del self._tick_assign[cell]
+        for (fid, a) in [k for k, t in self._tick_assign.items()
+                         if self.tick - t >= P["DELAI_MAX_MISSION"]]:
+            self._liberer(fid, a)
+        for f in [f for f, t in self._sans_offre.items() if self.tick - t > 4 * P["PERIODE_REEVAL"]]:
+            del self._sans_offre[f]
 
-    # ================================================================
-    #  Lancement des CFP (limité à la capacité de la flotte)
-    # ================================================================
-    def _zone_eligible(self, cell, info):
-        seuil = SCORE_MIN_ALERTE.get(info["type"], SCORE_MIN_DEFAUT)
-        return (info["score"] >= seuil
-                and cell not in self.agents_assignes
-                and cell not in self.zones_terminees
-                and cell not in self.missions_actives
-                and cell not in self._quarantaine
-                and self.tick - self._derniere_cfp.get(cell, -10 ** 6)
-                    >= PERIODE_RELANCE)
-
-    def _slots_cfp(self):
-        if not self.camions_connus:
-            return SLOTS_INITIAUX
-        occupes = len(set(self.agents_assignes.values()))
-        return max(0, len(self.camions_connus) - occupes
-                   - len(self.missions_actives) + 1)
+    # ---------------- CFP : selon le besoin, jamais selon l'effectif ----------------
+    def _eligible(self, fid, info):
+        seuil = P["SCORE_MIN_ALERTE"].get(info["type"], P["SCORE_MIN_DEFAUT"])
+        return (info["score"] >= seuil and fid not in self.missions_actives
+                and fid not in self._quarantaine
+                and self.tick - self._derniere_cfp.get(fid, -10 ** 6) >= P["PERIODE_RELANCE"])
 
     def _lancer_cfp(self):
-        slots = self._slots_cfp()
-        if slots <= 0:
-            return
-        ordre = sorted(self.priorites.items(),
-                       key=lambda kv: (-kv[1]["score"], kv[0]))
-        for cell, info in ordre:
-            if slots <= 0:
-                break
-            if not self._zone_eligible(cell, info):
+        for fid, info in sorted(self.priorites.items(),
+                                key=lambda kv: (-kv[1]["score"], kv[0])):
+            if not self._eligible(fid, info):
                 continue
-            self.missions_actives[cell] = {"tick_debut": self.tick, "offres": []}
-            self._derniere_cfp[cell] = self.tick
-            self.nb_cfp[cell] += 1
-            self._envoyer("CFP", "broadcast",
-                          {"cell": cell, "score": info["score"]})
-            slots -= 1
+            manque = info["besoin"] - len(self.agents_assignes.get(fid, ()))
+            if manque <= 0:
+                continue
+            self.missions_actives[fid] = {"tick_debut": self.tick, "offres": [], "n": manque}
+            self._derniere_cfp[fid] = self.tick
+            self.nb_cfp[fid] += 1
+            self._envoyer("CFP", "broadcast", {
+                "foyer": fid, "centre": info["centre"], "bord": info["bord"][:40],
+                "score": info["score"], "n": manque})
 
-    # ================================================================
-    #  Attribution (coût le plus bas gagne)
-    # ================================================================
+    def _contenu_foyer(self, fid):
+        i = self.priorites[fid]
+        return {"foyer": fid, "centre": i["centre"], "cases": i["cases"], "bord": i["bord"]}
+
+    # ---------------- Attribution ----------------
     def _attribuer_missions(self):
-        occupes = set(self.agents_assignes.values())
-        echues = [(c, m) for c, m in self.missions_actives.items()
-                  if self.tick - m["tick_debut"] >= DELAI_COLLECTE_OFFRES]
-        echues.sort(key=lambda cm: (-self.priorites.get(cm[0], {}).get("score", 0),
-                                    cm[1]["tick_debut"], cm[0]))
-        for cell, mission in echues:
-            valides = [o for o in mission["offres"]
-                       if o["agent"] not in occupes
-                       and (cell, o["agent"]) not in self._blacklist]
-            gagnant = (min(valides, key=lambda o: (o["cout"], -o["eau"],
-                                                   o["agent"]))["agent"]
-                       if valides else None)
-            for o in mission["offres"]:
-                perf = "ACCEPT-PROPOSAL" if o["agent"] == gagnant else "REJECT-PROPOSAL"
-                self._envoyer(perf, o["agent"], {"cell": cell})
-            del self.missions_actives[cell]
-            if gagnant is not None:
-                self.agents_assignes[cell] = gagnant
-                self._tick_assign[cell] = self.tick
-                occupes.add(gagnant)
+        occupes = self._occupes()
+        echues = [(f, m) for f, m in self.missions_actives.items()
+                  if self.tick - m["tick_debut"] >= P["DELAI_COLLECTE_OFFRES"]]
+        echues.sort(key=lambda fm: (-self.priorites.get(fm[0], {}).get("score", 0), fm[0]))
+        for fid, m in echues:
+            valides = sorted(
+                (o for o in m["offres"] if o["agent"] not in occupes
+                 and (fid, o["agent"]) not in self._blacklist),
+                key=lambda o: (o["cout"], -o["eau"], o["agent"]))
+            gagnants = {o["agent"] for o in valides[:m["n"]]}
+            for o in m["offres"]:
+                if o["agent"] in gagnants and fid in self.priorites:
+                    self._envoyer("ACCEPT-PROPOSAL", o["agent"], self._contenu_foyer(fid))
+                else:
+                    gagnants.discard(o["agent"])
+                    self._envoyer("REJECT-PROPOSAL", o["agent"], {"foyer": fid})
+            del self.missions_actives[fid]
+            if not gagnants:
+                self._sans_offre[fid] = self.tick
+            for a in gagnants:
+                self.agents_assignes.setdefault(fid, set()).add(a)
+                self._tick_assign[(fid, a)] = self.tick
+                occupes.add(a)
+            self._log(f"CFP {fid}: gagnants={sorted(gagnants)} offres="
+                      f"{[(o['agent'], round(o['cout'], 1)) for o in m['offres']]}")
 
-    # ================================================================
+    def _diffuser_foyers(self):
+        for fid, agents in self.agents_assignes.items():
+            if fid in self.priorites:
+                c = self._contenu_foyer(fid)
+                c["type"] = "foyer_maj"
+                for a in agents:
+                    self._envoyer("INFORM", a, c)
+
+    def _reaffecter(self):
+        """Foyer critique sans aucun camion et sans offre : on déplace un camion
+        d'un foyer nettement moins prioritaire (aucune connaissance de l'effectif)."""
+        crit = [(f, i) for f, i in self.priorites.items()
+                if i["score"] >= P["SEUIL_CRITIQUE"] and not self.agents_assignes.get(f)
+                and f in self._sans_offre]
+        if not crit:
+            return
+        fid, info = max(crit, key=lambda fi: fi[1]["score"])
+        donneurs = [(f, s) for f, s in self.agents_assignes.items()
+                    if f != fid and f in self.priorites
+                    and self.priorites[f]["score"] <= info["score"] * P["RATIO_REAFFECTATION"]]
+        for f0, s0 in sorted(donneurs, key=lambda fs: self.priorites[fs[0]]["score"]):
+            cands = sorted(c for c in s0 if self.tick - self._derniere_reaff.get(c, -999)
+                           >= P["COOLDOWN_REAFF"])
+            if not cands:
+                continue
+            c = cands[0]
+            self._liberer(f0, c)
+            self.agents_assignes.setdefault(fid, set()).add(c)
+            self._tick_assign[(fid, c)] = self.tick
+            self._derniere_reaff[c] = self.tick
+            msg = self._contenu_foyer(fid)
+            msg["type"] = "reaffectation"
+            self._envoyer("INFORM", c, msg)
+            self._sans_offre.pop(fid, None)
+            self._log(f"réaffectation {c}: {f0} -> {fid} (score {info['score']:.0f})")
+            return
+
     def _envoyer(self, performative, receiver, content):
         self.messages_sortants.append({
-            "performative": performative, "sender": self.id,
-            "receiver": receiver, "content": content,
-            "timestamp": self.tick,
-        })
+            "performative": performative, "sender": self.id, "receiver": receiver,
+            "content": content, "timestamp": self.tick})
 
     def get_log_info(self):
-        return (f"  -> {self.id} | priorités:{len(self.priorites):2d} "
-                f"| CFP en cours:{len(self.missions_actives):2d} "
-                f"| assignées:{dict(self.agents_assignes)} "
-                f"| éteintes:{len(self.zones_terminees):2d} "
+        return (f"  -> {self.id} | foyers:{len(self.priorites):2d} "
+                f"| CFP:{len(self.missions_actives):2d} "
+                f"| assignés:{ {k: sorted(v) for k, v in self.agents_assignes.items()} } "
                 f"| quarantaine:{len(self._quarantaine)}")

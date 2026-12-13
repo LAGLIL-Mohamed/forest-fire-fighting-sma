@@ -1,6 +1,7 @@
 """Camion : mission = FOYER (C1), position d'arrosage côté sûr (C2), claims entre
 camions (C3), bord d'abord (C4), mode autonome (C5), recharge anticipée avec
-choix base/lac/ravitailleur (C6, R5), réaffectation (C7), danger (C9)."""
+choix base/lac/ravitailleur (C6, R5), réaffectation (C7), danger (C9),
+volontariat sans coordinateur, défense des maisons par coupe-feu humide."""
 import config as C
 from agents.navigation import MemoireLocale, prochain_pas, cheb
 
@@ -33,7 +34,20 @@ TIMEOUT_CHEF = 30
 DELAI_INATTEIGNABLE = 30
 DELAI_IGNORE_ETEINT = 8
 
-ABONNEMENTS  = {"CFP", "INFORM:chef_ping", "CLAIM:camion_claim"}
+DELAI_VOLONTAIRES = 2
+DELAI_REVOLONTAIRE = 10
+
+# --- Défense des maisons (coupe-feu humide) ---
+SEUIL_DEFENSE        = 0.5     # risque à partir duquel on défend (mettre 2.0 pour désactiver)
+SEUIL_DEFENSE_DOUBLE = 0.85    # au-delà, deux défenseurs
+DELAI_FIN_DEFENSE    = 15      # ticks sans alerte -> la menace est passée
+REARROSAGE           = 25      # on remouille une case après ce délai
+DIST_COUPE_FEU       = 3       # distance de la ligne à la maison, côté feu
+LARGEUR_COUPE_FEU    = 2       # demi-largeur de la ligne (2 -> 5 cases)
+EAU_MIN_DEFENSE      = 30.0
+
+ABONNEMENTS  = {"CFP", "INFORM:chef_ping", "CLAIM:camion_claim",
+                "INFORM:alerte_maison", "INFORM:volontaire"}
 ABO_AUTONOME = {"INFORM:front", "INFORM:nouvelles_cases"}
 
 
@@ -87,6 +101,13 @@ class Camion:
         self.nb_cases_eteintes = 0
         self.ticks_intervention = 0
         self.distance_parcourue = 0
+        # négociation entre camions
+        self.volontaires = {}          # fid -> {debut, cles, info}
+        self.alertes_vues = {}         # fid -> tick
+        self.couverts = {}             # fid -> {camion: expire}
+        # défense des maisons
+        self.defense = None            # {"fid", "alerte", "vu", "rang", "nb"}
+        self.def_arrose = {}           # cell -> tick du dernier jet
 
     # ================================================================
     #  Perception
@@ -125,6 +146,8 @@ class Camion:
             del self.feux_signales[c]
         for k in [k for k, v in self.pos_autres.items() if self.tick - v[2] > 8]:
             del self.pos_autres[k]
+        for c in [c for c, t in self.def_arrose.items() if self.tick - t > 4 * REARROSAGE]:
+            del self.def_arrose[c]
 
     # ================================================================
     #  Messages
@@ -178,6 +201,13 @@ class Camion:
             elif t in ("front", "nouvelles_cases") and self.autonome:
                 for c in content.get("front" if t == "front" else "cases", {}):
                     self.feux_signales[tuple(c)] = self.tick
+            elif t == "alerte_maison":
+                self._sur_alerte_defense(content)
+                self._sur_alerte(content)
+            elif t == "volontaire":
+                v = self.volontaires.get(content.get("foyer"))
+                if v is not None:
+                    v["cles"][sender] = tuple(content.get("cle", (10 ** 6, sender)))
         elif perf == "CLAIM" and t == "camion_claim":
             self._recevoir_claim(sender, content)
 
@@ -257,12 +287,15 @@ class Camion:
     def _envoyer_claim(self):
         self._envoyer("CLAIM", "broadcast", {
             "type": "camion_claim", "cell": self.cible, "stand": self.stand,
-            "expire": self.tick + DUREE_CLAIM, "pos": (self.x, self.y)})
+            "expire": self.tick + DUREE_CLAIM, "pos": (self.x, self.y),
+            "foyer": self.foyer["id"] if self.foyer else None})
 
     def _recevoir_claim(self, sender, content):
         cell = tuple(content.get("cell", ()))
         if len(cell) != 2:
             return
+        if content.get("foyer") is not None:
+            self.couverts.setdefault(content["foyer"], {})[sender] = content.get("expire", 0)
         pos = tuple(content.get("pos", ()))
         stand = tuple(content["stand"]) if content.get("stand") else None
         self.claims_autres[cell] = (sender, content.get("expire", 0))
@@ -386,12 +419,14 @@ class Camion:
             else:
                 self._terminer_mission()
         self._conflit = False
-
+        if self.volontaires:
+            self._decider_volontaires()
         if   self.etat == "DISPONIBLE":   self._etat_disponible()
         elif self.etat == "EN_ROUTE":     self._etat_en_route()
         elif self.etat == "INTERVENTION": self._etat_intervention(env)
         elif self.etat == "DEMANDE_EAU":  self._etat_demande_eau()
         elif self.etat == "RECHARGE":     self._etat_recharge()
+        elif self.etat == "DEFENSE":      self._etat_defense(env)
         self._emissions()
         msgs, self.messages_sortants = self.messages_sortants, []
         return msgs
@@ -599,3 +634,159 @@ class Camion:
         return (f"  -> {self.id} | Pos:({self.x:2d},{self.y:2d}) "
                 f"| {self.etat:12s} | Eau:{self.eau:5.1f} | Foyer:{fid:>8s} "
                 f"| Cible:{cible:>10s}{' | AUTONOME' if self.autonome else ''}")
+
+    # ================================================================
+    #  Volontariat (négociation entre camions, sans coordinateur)
+    # ================================================================
+    def _sur_alerte(self, c):
+        fid = c.get("foyer")
+        if (fid is None or self.etat != "DISPONIBLE" or self.eau <= SEUIL_EAU_PROPOSITION
+                or fid in self.volontaires
+                or self.tick - self.alertes_vues.get(fid, -99) < DELAI_REVOLONTAIRE):
+            return
+        bord = [tuple(x) for x in c.get("bord", ())]
+        if not bord:
+            return
+        d = min(cheb((self.x, self.y), b) for b in bord)
+        if d >= DISTANCE_MAX_MISSION:
+            return
+        cle = (d, self.id)
+        self.alertes_vues[fid] = self.tick
+        self.volontaires[fid] = {"debut": self.tick, "cles": {self.id: cle}, "info": c}
+        self._envoyer("INFORM", "broadcast", {"type": "volontaire", "foyer": fid, "cle": cle})
+
+    def _decider_volontaires(self):
+        """Après un court délai, les meilleures clés partent, en nombre égal au
+        besoin restant : accord sans coordinateur. La défense passe avant le combat."""
+        dus = [f for f, v in self.volontaires.items()
+               if self.tick - v["debut"] >= DELAI_VOLONTAIRES]
+        for fid in sorted(dus, key=lambda f: not str(f).startswith("def_")):
+            v = self.volontaires.pop(fid)
+            if v["info"].get("defense"):
+                self._decider_defense(fid, v)
+                continue
+            if self.etat != "DISPONIBLE":
+                continue
+            deja = sum(1 for e in self.couverts.get(fid, {}).values() if e > self.tick)
+            restant = int(v["info"].get("besoin", 1)) - deja
+            gagnants = [a for a, _ in sorted(v["cles"].items(), key=lambda kv: kv[1])[:max(0, restant)]]
+            if self.id not in gagnants:
+                continue
+            self._adopter_foyer(fid, v["info"])
+            if self._choisir_cible_foyer():
+                self.etat = "EN_ROUTE"
+                if self.chef_id is not None:
+                    self._envoyer("INFORM", self.chef_id,
+                                  {"type": "mission_spontanee", "foyer": fid})
+            else:
+                self.foyer = None
+
+    # ================================================================
+    #  Défense des maisons : coupe-feu humide
+    # ================================================================
+    def _couvert_defense(self, dfid):
+        return sum(1 for e in self.couverts.get(dfid, {}).values() if e > self.tick)
+
+    def _cases_coupe_feu(self, c):
+        """Ligne entre le feu et la maison menacée, perpendiculaire à leur axe."""
+        if not c.get("maison"):
+            return []
+        m = tuple(c["maison"])
+        bord = [tuple(b) for b in c.get("bord", ())] or \
+               ([tuple(c["centre"])] if c.get("centre") else [])
+        if not bord:
+            return []
+        f = min(bord, key=lambda b: (cheb(b, m), b))
+        ux = (m[0] > f[0]) - (m[0] < f[0])
+        uy = (m[1] > f[1]) - (m[1] < f[1])
+        if ux == 0 and uy == 0:
+            return []
+        k = min(DIST_COUPE_FEU, max(1, cheb(m, f) - 2))
+        bx, by = m[0] - k * ux, m[1] - k * uy
+        px, py = -uy, ux
+        cells = []
+        for t in range(-LARGEUR_COUPE_FEU, LARGEUR_COUPE_FEU + 1):
+            p = (bx + t * px, by + t * py)
+            if (0 <= p[0] < self.taille and 0 <= p[1] < self.taille
+                    and self.memoire.terrain.get(p) not in (3, 4)):
+                cells.append(p)
+        return cells
+
+    def _sur_alerte_defense(self, c):
+        risque = float(c.get("risque", 0.0))
+        if not c.get("maison") or risque < SEUIL_DEFENSE:
+            return
+        m = tuple(c["maison"])
+        dfid = f"def_{m[0] // 5}_{m[1] // 5}"
+        besoin = 2 if risque >= SEUIL_DEFENSE_DOUBLE else 1
+        if self.etat == "DEFENSE" and self.defense and self.defense["fid"] == dfid:
+            self.defense["alerte"], self.defense["vu"] = c, self.tick   # la menace persiste
+            return
+        if (dfid in self.volontaires or self.eau < EAU_MIN_DEFENSE
+                or self.etat in ("DEFENSE", "DEMANDE_EAU", "RECHARGE")
+                or self.tick - self.alertes_vues.get(dfid, -99) < DELAI_REVOLONTAIRE
+                or self._couvert_defense(dfid) >= besoin):
+            return
+        cells = self._cases_coupe_feu(c)
+        if not cells:
+            return
+        d = min(cheb((self.x, self.y), p) for p in cells)
+        if d >= DISTANCE_MAX_MISSION:
+            return
+        occupe = 0 if self.etat == "DISPONIBLE" else 1     # les libres passent d'abord
+        cle = (occupe, d, self.id)
+        self.alertes_vues[dfid] = self.tick
+        self.volontaires[dfid] = {"debut": self.tick, "cles": {self.id: cle},
+                                  "info": dict(c, besoin=besoin, defense=True)}
+        self._envoyer("INFORM", "broadcast", {"type": "volontaire", "foyer": dfid, "cle": cle})
+
+    def _decider_defense(self, dfid, v):
+        if self.etat in ("DEFENSE", "DEMANDE_EAU", "RECHARGE") or self.eau < EAU_MIN_DEFENSE:
+            return
+        restant = int(v["info"].get("besoin", 1)) - self._couvert_defense(dfid)
+        gagnants = [a for a, _ in sorted(v["cles"].items(), key=lambda kv: kv[1])[:max(0, restant)]]
+        if self.id not in gagnants:
+            return
+        if self.etat in ("EN_ROUTE", "INTERVENTION"):
+            self._terminer_mission()                # on libère le foyer en cours
+        self.defense = {"fid": dfid, "alerte": v["info"], "vu": self.tick,
+                        "rang": gagnants.index(self.id), "nb": len(gagnants)}
+        self.cible = self.stand = None
+        self.etat = "DEFENSE"
+        self._envoyer_claim_defense()
+
+    def _envoyer_claim_defense(self):
+        self._envoyer("CLAIM", "broadcast", {
+            "type": "camion_claim", "cell": (self.x, self.y), "stand": None,
+            "expire": self.tick + DUREE_CLAIM, "pos": (self.x, self.y),
+            "foyer": self.defense["fid"]})
+
+    def _etat_defense(self, env):
+        d = self.defense
+        if d is None or self.tick - d["vu"] > DELAI_FIN_DEFENSE:
+            self.defense = None
+            self.etat = "DISPONIBLE"
+            return
+        if self.eau < CONSO_EAU:
+            self.defense = None
+            self._entrer_demande_eau()          # sans foyer : retour DISPONIBLE après recharge
+            return
+        if self.tick % PERIODE_CLAIM == 0:
+            self._envoyer_claim_defense()
+        cells = [p for p in self._cases_coupe_feu(d["alerte"])
+                 if p not in self.feux_connus and p not in self.feux_locaux]
+        if d["nb"] > 1:
+            cells = cells[d["rang"]::d["nb"]]              # partage de la ligne
+        a_faire = [p for p in cells if self.tick - self.def_arrose.get(p, -99) >= REARROSAGE]
+        if not a_faire:
+            return                                          # coupe-feu à jour
+        me = (self.x, self.y)
+        cible = min(a_faire, key=lambda p: (cheb(me, p), p))
+        if cheb(me, cible) > PORTEE_ARROSAGE:
+            if not self._avancer_vers(cible, PORTEE_ARROSAGE):
+                self.def_arrose[cible] = self.tick          # inaccessible : on passe
+            return
+        env.arroser_preventif(cible[0], cible[1])
+        self.eau = max(0.0, self.eau - CONSO_EAU)
+        self.def_arrose[cible] = self.tick
+        self.ticks_intervention += 1
