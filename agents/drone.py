@@ -57,6 +57,17 @@ DUREE_ORPHELIN    = 15
 ABONNEMENTS = {"INFORM:front", "INFORM:nouvelles_cases", "INFORM:feux_disparus",
                "INFORM:visites_recentes", "CLAIM", "REQUEST"}
 
+# --- Politique de décision paramétrable (apprentissage) ---
+# Critères d'une cible : age, dist, repulsion, recente, risque, bord,
+#                        sous_vent, prediction, orphelin, batterie, intensite
+W_CIBLE_DEFAUT = np.array([POIDS_AGE, -POIDS_DIST, -POIDS_REPULS, -PENALITE_RECENTE,
+                           POIDS_RISQUE, POIDS_BORD, POIDS_SOUS_VENT, POIDS_PRED,
+                           BONUS_ORPHELIN, 0.0, 0.0])
+ECHELLE_CIBLE  = np.array([50.0, 30.0, 3.0, 1.0, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+# Critères d'un point d'exploration : age_zone, dist, repulsion, risque, quadrant
+W_EXPLO_DEFAUT = np.array([1.0, -POIDS_DIST_EXPLO, -POIDS_REPULS_EXPLO,
+                           POIDS_RISQUE_EXPLO, -POIDS_QUADRANT])
+
 
 def _cheb(a, b):
     return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
@@ -105,6 +116,11 @@ class Drone:
         self.dernier_scan_tick  = -999
         self.etat = "EXPLORATION"
         self.vent = ((1, 0), 0.5)
+
+        # Politique de décision (remplaçable par une politique apprise)
+        self.w_cible  = W_CIBLE_DEFAUT
+        self.w_explo  = W_EXPLO_DEFAUT
+        self.residuel = None          # fonction apprise optionnelle (features normalisées -> scores)
 
         self.waypoints   = self._calculer_waypoints()
         self._fenetres   = {w: self._fenetre(w) for w in self.waypoints}
@@ -426,8 +442,24 @@ class Drone:
         self.etat = "COUVERTURE" if self.front_connu else "EXPLORATION"
 
     # ================================================================
-    #  5. Choix de cible : âge, distance, répulsion + risque, vent, prédiction
+    #  5. Choix de cible : score = w . features (+ résiduel appris)
     # ================================================================
+    def _features_cible(self, c, claimed):
+        (vx, vy), force = self.vent
+        T, car = self.taille, self.carte
+        d = math.hypot(c[0] - self.x, c[1] - self.y)
+        age = min(self.tick - car.derniere_visite[c[1], c[0]], AGE_PLAFOND)
+        repuls = sum(1.0 / (1.0 + math.hypot(c[0] - a[0], c[1] - a[1])) for a in claimed)
+        n = (c[0] + vx, c[1] + vy)
+        sous_vent = 0.0
+        if (0 <= n[0] < T and 0 <= n[1] < T and car.terrain_connu[n[1], n[0]] in (1, 2)
+                and car.feu_connu[n[1], n[0]] == 0):
+            sous_vent = force
+        return [age, d, repuls, 1.0 if c in self.cibles_recentes else 0.0,
+                self._risque(c), 1.0 if c in self._bord else 0.0, sous_vent,
+                self._bonus_pred(c), 1.0 if c in self.orphelins else 0.0,
+                self.batterie / 100.0, self.front_connu.get(c, 0.0) / 100.0]
+
     def _choisir_cible(self):
         if not self.front_connu:
             return None
@@ -436,28 +468,13 @@ class Drone:
                       if c not in claimed and c != (self.x, self.y) and self._faisable(c)]
         if not candidates:
             return None
-        (vx, vy), force = self.vent
-        T, car = self.taille, self.carte
-
-        def score(c):
-            d = math.hypot(c[0] - self.x, c[1] - self.y)
-            age = min(self.tick - car.derniere_visite[c[1], c[0]], AGE_PLAFOND)
-            repuls = sum(1.0 / (1.0 + math.hypot(c[0] - a[0], c[1] - a[1])) for a in claimed)
-            s = (POIDS_AGE * age - POIDS_DIST * d - POIDS_REPULS * repuls
-                 - (PENALITE_RECENTE if c in self.cibles_recentes else 0.0))
-            s += POIDS_RISQUE * self._risque(c)                       # D1
-            if c in self._bord:
-                s += POIDS_BORD
-            n = (c[0] + vx, c[1] + vy)                                # front sous le vent
-            if 0 <= n[0] < T and 0 <= n[1] < T and car.terrain_connu[n[1], n[0]] in (1, 2) \
-                    and car.feu_connu[n[1], n[0]] == 0:
-                s += POIDS_SOUS_VENT * force
-            s += POIDS_PRED * self._bonus_pred(c)                     # D3
-            if c in self.orphelins:
-                s += BONUS_ORPHELIN                                   # D6
-            return s
-
-        cible = max(candidates, key=lambda c: (score(c), -c[0], -c[1]))
+        F = np.array([self._features_cible(c, claimed) for c in candidates], dtype=float)
+        scores = F @ self.w_cible
+        if self.residuel is not None:
+            scores = scores + self.residuel(F / ECHELLE_CIBLE)
+        i = max(range(len(candidates)),
+                key=lambda k: (scores[k], -candidates[k][0], -candidates[k][1]))
+        cible = candidates[i]
         self.cibles_recentes.append(cible)
         return cible
 
@@ -514,22 +531,22 @@ class Drone:
         me = (self.x, self.y)
         ages = self._ages_waypoints()
         risques = self._risque_waypoints()
-        poids_q = POIDS_QUADRANT if (self.utiliser_quadrant and self.tick < DUREE_QUADRANT) else 0.0
-        meilleur, meilleur_cle = None, None
+        gate = 1.0 if (self.utiliser_quadrant and self.tick < DUREE_QUADRANT) else 0.0
+        cands, lignes = [], []
         for w in self.waypoints:
             if _cheb(me, w) <= SEUIL_ARRIVEE_EXPLO or not self._faisable(w):
                 continue
             repuls = sum(1.0 / (1.0 + math.hypot(w[0] - a[0], w[1] - a[1]))
                          for a in self.explo_autres)
-            s = (ages[w] - POIDS_DIST_EXPLO * _cheb(me, w)
-                 - POIDS_REPULS_EXPLO * repuls
-                 + POIDS_RISQUE_EXPLO * risques.get(w, 0.0)            # D2
-                 - poids_q * math.hypot(w[0] - self.quadrant_centre[0],
-                                        w[1] - self.quadrant_centre[1]))
-            cle = (s, -w[0], -w[1])
-            if meilleur_cle is None or cle > meilleur_cle:
-                meilleur, meilleur_cle = w, cle
-        return meilleur
+            quad = gate * math.hypot(w[0] - self.quadrant_centre[0],
+                                     w[1] - self.quadrant_centre[1])
+            cands.append(w)
+            lignes.append([ages[w], _cheb(me, w), repuls, risques.get(w, 0.0), quad])
+        if not cands:
+            return None
+        s = np.array(lignes, dtype=float) @ self.w_explo
+        i = max(range(len(cands)), key=lambda k: (s[k], -cands[k][0], -cands[k][1]))
+        return cands[i]
 
     def _explorer(self, env):
         if self.batterie < BATTERIE_ECO and self.tick % 2 == 1:

@@ -1,9 +1,19 @@
+import sys
+
 import pygame
 
 import config as C
 from simulation import Simulation
 from vue_pygame import VuePygame
 from logger import SimLogger
+
+
+def charger_politique():
+    """python main.py --politique rl/modeles/mlp.npz"""
+    if "--politique" in sys.argv:
+        from rl.politiques import PolitiqueDrone
+        return PolitiqueDrone.charger(sys.argv[sys.argv.index("--politique") + 1])
+    return None
 
 
 def executer(action, sim, etat):
@@ -35,6 +45,13 @@ def executer(action, sim, etat):
         sim.env.ajouter_feu_aleatoire()
     elif nature == "chef":
         sim.basculer_chef()
+    elif nature == "politique":
+        if etat.get("pol_apprise") is None:
+            print("Aucune politique chargée (lancer avec --politique fichier.npz)")
+        else:
+            utilise = sim.politique_drone is not None
+            sim.definir_politique(None if utilise else etat["pol_apprise"])
+            print("Drones :", "règles d'origine" if utilise else "politique apprise")
     elif nature == "pause":
         etat["pause"] = not etat["pause"]
     elif nature == "pas":
@@ -65,17 +82,19 @@ def action_clavier(event):
         pygame.K_2: "diff:Normal",
         pygame.K_3: "diff:Difficile",
         pygame.K_4: "diff:Extrême",
-        pygame.K_x: "chef",        # coupe / rétablit le Chef (test du mode autonome)
+        pygame.K_x: "chef",          # coupe / rétablit le Chef (test du mode autonome)
+        pygame.K_k: "politique",     # bascule règles / politique apprise des drones
     }
     return table.get(event.key)
 
 
 def main():
     logger = SimLogger("simulation_log.txt", console=False)
-    sim = Simulation(logger=logger)
+    pol = charger_politique()
+    sim = Simulation(logger=logger, politique_drone=pol)
     vue = VuePygame(C.TAILLE, C.TAILLE_CASE)
 
-    etat = {"pause": False, "vitesse": C.VITESSE_INITIALE}
+    etat = {"pause": False, "vitesse": C.VITESSE_INITIALE, "pol_apprise": pol}
     temps = 0
     en_cours = True
 
@@ -111,4 +130,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--equipe" in sys.argv:
+        from rl.equipe import ParamsEquipe
+        ParamsEquipe.charger(sys.argv[sys.argv.index("--equipe") + 1]).appliquer()
     main()

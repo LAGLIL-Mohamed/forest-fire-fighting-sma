@@ -10,6 +10,7 @@ from agents.evaluateur import Evaluateur
 from agents.chef_unite import ChefUnite
 from agents.camion import Camion
 from agents.ravitailleur import Ravitailleur
+from rl.politiques import PolitiqueDrone
 
 DIRECTIONS_VENT = {"N": (0, -1), "S": (0, 1), "O": (-1, 0), "E": (1, 0)}
 OFFSETS_BASE = [(-1, -1), (1, -1), (0, 1), (-1, 1), (1, 1),
@@ -18,12 +19,13 @@ OFFSETS_BASE = [(-1, -1), (1, -1), (0, 1), (-1, 1), (1, 1),
 
 class Simulation:
     def __init__(self, taille=C.TAILLE, equipe=None, scenario="Un foyer",
-                 difficulte="Normal", seed=None, logger=None):
+                 difficulte="Normal", seed=None, logger=None, politique_drone=None):
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
         self.taille = taille
         self.logger = logger
+        self.politique_drone = politique_drone      # None = règles d'origine
         self.scenarios = list(C.SCENARIOS)
         self.scenario_nom = scenario
         self.difficulte_nom = difficulte
@@ -64,6 +66,13 @@ class Simulation:
         self._episode = False
         self._t_app = self._t_det = self._t_reac = None
 
+    # ---------------- Politique des drones ----------------
+    def definir_politique(self, politique):
+        """None = règles d'origine. S'applique aussi aux drones déjà présents."""
+        self.politique_drone = politique
+        for d in self.drones:
+            (politique or PolitiqueDrone.defaut()).appliquer(d)
+
     # ---------------- Équipe dynamique ----------------
     def _centre_quadrant(self, i):
         T = self.taille
@@ -81,6 +90,8 @@ class Simulation:
             self.drones.append(Drone(f"Drone_{i + 1}", x, y, self.taille, centre,
                                      self.env.base_centre, self.bus,
                                      utiliser_quadrant=depart_quadrant))
+            if self.politique_drone is not None:
+                self.politique_drone.appliquer(self.drones[-1])
         elif type_ == "camions":
             ox, oy = OFFSETS_BASE[i % len(OFFSETS_BASE)]
             self.camions.append(Camion(f"Camion_{i + 1}", bx + ox, by + oy, self.taille,
@@ -244,7 +255,7 @@ class Simulation:
             "messages": self.bus.total_messages(),
             "messages_par_tick": self.bus.total_messages() / max(1, self.tick),
             "copies_messages": self.bus.nb_copies,
-            "compteurs_perf": dict(self.bus.compteurs),     # ACCEPT/REFUSE (D6)
+            "compteurs_perf": dict(self.bus.compteurs),
             "drones_crashes": self.drones_crashes,
             "batterie_moyenne": batt,
         }
