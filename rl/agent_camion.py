@@ -21,6 +21,7 @@ class PolitiqueCamionRL:
         self.mode = mode
         self.trace = [] if trace else None
         self.t = 0
+        self.temp = 1.0                 # température d'échantillonnage (exploration PPO)
 
     @property
     def copie_regles(self):
@@ -48,7 +49,7 @@ class PolitiqueCamionRL:
                     torch.from_numpy(Xs)[None], torch.from_numpy(G)[None],
                     torch.ones(1, len(sel), dtype=torch.bool))[0]
                 if self.mode == "echantillon":
-                    dist = Categorical(logits=logits)
+                    dist = Categorical(logits=logits / self.temp)
                     a = int(dist.sample())
                     lp = float(dist.log_prob(torch.tensor(a)))
                 else:
