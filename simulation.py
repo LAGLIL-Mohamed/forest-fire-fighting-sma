@@ -19,13 +19,15 @@ OFFSETS_BASE = [(-1, -1), (1, -1), (0, 1), (-1, 1), (1, 1),
 
 class Simulation:
     def __init__(self, taille=C.TAILLE, equipe=None, scenario="Un foyer",
-                 difficulte="Normal", seed=None, logger=None, politique_drone=None):
+                 difficulte="Normal", seed=None, logger=None, politique_drone=None,
+                 politique_camion=None):
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
         self.taille = taille
         self.logger = logger
         self.politique_drone = politique_drone      # None = règles d'origine
+        self.politique_camion = politique_camion    # None = règles d'origine
         self.scenarios = list(C.SCENARIOS)
         self.scenario_nom = scenario
         self.difficulte_nom = difficulte
@@ -73,6 +75,14 @@ class Simulation:
         for d in self.drones:
             (politique or PolitiqueDrone.defaut()).appliquer(d)
 
+    def definir_politique_camion(self, politique):
+        """None = règles d'origine."""
+        self.politique_camion = politique
+        for c in self.camions:
+            c.agent_rl = None
+            if politique is not None:
+                politique.appliquer(c)
+
     # ---------------- Équipe dynamique ----------------
     def _centre_quadrant(self, i):
         T = self.taille
@@ -97,6 +107,8 @@ class Simulation:
             self.camions.append(Camion(f"Camion_{i + 1}", bx + ox, by + oy, self.taille,
                                        self.env.base_centre, self.bus,
                                        lac_position=C.LAC_POS))
+            if self.politique_camion is not None:
+                self.politique_camion.appliquer(self.camions[-1])
         elif type_ == "ravitailleurs":
             self.ravitailleurs.append(Ravitailleur(f"Rav_{i + 1}", bx, by, self.taille,
                                                    C.LAC_POS, self.bus))

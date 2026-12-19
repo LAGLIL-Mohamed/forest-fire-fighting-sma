@@ -373,7 +373,12 @@ class Camion:
             vois = sum(1 for n in self._voisins8(c) if self._revendiquee(n))
             return (cheb(me, c) + 4 * vois, c)
 
-        for c in sorted(cands, key=cle)[:6]:
+        ordre = sorted(cands, key=cle)
+        agent = getattr(self, "agent_rl", None)
+        if agent is not None and ordre:
+            i = agent.choisir_cible(self, ordre, 0)        # 0 = choix des règles
+            ordre = [ordre[i]] + ordre[:i] + ordre[i + 1:]
+        for c in ordre[:6]:
             stand = self._position_arrosage(c)
             if stand is not None:
                 self.cible, self.stand = c, stand
@@ -534,7 +539,11 @@ class Camion:
             self._nb_eteintes_mission += 1
             self.nb_cases_eteintes += 1
         self.cible = self.stand = None
-        if self.eau < SEUIL_EAU_ANTICIPE and self.feux_connus:    # C6
+        agent = getattr(self, "agent_rl", None)
+        if agent is not None and self.feux_connus:
+            if self._decider_eau(agent):
+                return
+        elif self.eau < SEUIL_EAU_ANTICIPE and self.feux_connus:    # C6
             self._entrer_demande_eau()
             return
         self._reprendre_foyer()
@@ -554,6 +563,31 @@ class Camion:
             self._terminer_mission()
         else:
             self._abandonner("Inatteignable")
+
+    # ---------------- Eau appris : continuer / recharger où ? ----------------
+    def _decider_eau(self, agent):
+        """Politique apprise. Renvoie True si le camion part recharger."""
+        opts = ["continuer", "base"] + (["lac"] if self.lac_position is not None else []) \
+               + ["ravitailleur"]
+        i_regles = 0
+        if agent.copie_regles and self.eau < SEUIL_EAU_ANTICIPE:
+            src, temps = self._choisir_source()
+            i_regles = opts.index(src) if temps <= TEMPS_DIRECT_MAX else opts.index("ravitailleur")
+        choix = opts[agent.choisir_eau(self, opts, i_regles)]
+        if choix == "continuer":
+            return False
+        self._recharger(choix)
+        return True
+
+    def _recharger(self, option):
+        if option == "ravitailleur":                  # on demande et on attend un ravitailleur
+            self.etat = "DEMANDE_EAU"
+            self.tick_demande_eau = self.tick
+            self._demander_eau()
+        else:                                         # trajet direct base ou lac
+            self.etat = "DEMANDE_EAU"
+            self.tick_demande_eau = self.tick
+            self._passer_recharge(option)
 
     # ---------------- Eau (C6, R5) ----------------
     def _choisir_source(self):

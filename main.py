@@ -9,10 +9,22 @@ from logger import SimLogger
 
 
 def charger_politique():
-    """python main.py --politique rl/modeles/mlp.npz"""
+    """python main.py --politique rl/modeles/ppo.pt   (ou un .npz de l'ancienne version)"""
     if "--politique" in sys.argv:
+        chemin = sys.argv[sys.argv.index("--politique") + 1]
+        if chemin.endswith(".pt"):
+            from rl.agent_drone import PolitiqueDroneRL
+            return PolitiqueDroneRL.charger(chemin)
         from rl.politiques import PolitiqueDrone
-        return PolitiqueDrone.charger(sys.argv[sys.argv.index("--politique") + 1])
+        return PolitiqueDrone.charger(chemin)
+    return None
+
+
+def charger_politique_camion():
+    """python main.py --camion rl/modeles/camion_im.pt"""
+    if "--camion" in sys.argv:
+        from rl.agent_camion import PolitiqueCamionRL
+        return PolitiqueCamionRL.charger(sys.argv[sys.argv.index("--camion") + 1])
     return None
 
 
@@ -91,7 +103,8 @@ def action_clavier(event):
 def main():
     logger = SimLogger("simulation_log.txt", console=False)
     pol = charger_politique()
-    sim = Simulation(logger=logger, politique_drone=pol)
+    sim = Simulation(logger=logger, politique_drone=pol,
+                     politique_camion=charger_politique_camion())
     vue = VuePygame(C.TAILLE, C.TAILLE_CASE)
 
     etat = {"pause": False, "vitesse": C.VITESSE_INITIALE, "pol_apprise": pol}

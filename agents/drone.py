@@ -468,12 +468,16 @@ class Drone:
                       if c not in claimed and c != (self.x, self.y) and self._faisable(c)]
         if not candidates:
             return None
-        F = np.array([self._features_cible(c, claimed) for c in candidates], dtype=float)
-        scores = F @ self.w_cible
-        if self.residuel is not None:
-            scores = scores + self.residuel(F / ECHELLE_CIBLE)
-        i = max(range(len(candidates)),
-                key=lambda k: (scores[k], -candidates[k][0], -candidates[k][1]))
+        agent_rl = getattr(self, "agent_rl", None)
+        i_regles = None
+        if agent_rl is None or agent_rl.copie_regles:
+            F = np.array([self._features_cible(c, claimed) for c in candidates], dtype=float)
+            scores = F @ self.w_cible
+            if self.residuel is not None:
+                scores = scores + self.residuel(F / ECHELLE_CIBLE)
+            i_regles = max(range(len(candidates)),
+                           key=lambda k: (scores[k], -candidates[k][0], -candidates[k][1]))
+        i = i_regles if agent_rl is None else agent_rl.choisir_cible(self, candidates, i_regles)
         cible = candidates[i]
         self.cibles_recentes.append(cible)
         return cible
@@ -544,8 +548,12 @@ class Drone:
             lignes.append([ages[w], _cheb(me, w), repuls, risques.get(w, 0.0), quad])
         if not cands:
             return None
-        s = np.array(lignes, dtype=float) @ self.w_explo
-        i = max(range(len(cands)), key=lambda k: (s[k], -cands[k][0], -cands[k][1]))
+        agent_rl = getattr(self, "agent_rl", None)
+        i_regles = None
+        if agent_rl is None or agent_rl.copie_regles:
+            s = np.array(lignes, dtype=float) @ self.w_explo
+            i_regles = max(range(len(cands)), key=lambda k: (s[k], -cands[k][0], -cands[k][1]))
+        i = i_regles if agent_rl is None else agent_rl.choisir_explo(self, cands, i_regles)
         return cands[i]
 
     def _explorer(self, env):
