@@ -308,7 +308,7 @@ class Evaluateur:
             "performative": "INFORM", "sender": self.id, "receiver": self.chef_id,
             "content": {"type": "priorites", "foyers": foyers},
             "timestamp": self.tick})
-        if self.cerveau is not None and self.cerveau.mode == "appris":
+        if self.cerveau is not None and self.cerveau.mode != "regles":
             menaces = sorted((f for f in foyers if f.get("alerte", 0.0) > 0.5
                               and f.get("maison") is not None),
                              key=lambda f: -f["alerte"])[:P["MAX_ALERTES"]]
