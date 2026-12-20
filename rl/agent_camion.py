@@ -25,7 +25,7 @@ class PolitiqueCamionRL:
 
     @property
     def copie_regles(self):
-        return self.mode == "regles"
+        return self.mode in ("regles", "dagger")
 
     def appliquer(self, camion):
         camion.agent_rl = self
@@ -56,7 +56,8 @@ class PolitiqueCamionRL:
                     a = int(logits.argmax())
         if self.trace is not None:
             self.trace.append({"kind": kind, "X": Xs, "G": G, "a": a, "lp": lp,
-                               "t": self.t, "agent": cam.id})
+                               "t": self.t, "agent": cam.id,
+                               "label": int(i_regles) if self.copie_regles else a})
         return int(sel[a])
 
     def sauver(self, chemin):

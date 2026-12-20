@@ -25,10 +25,10 @@ def _init():
 
 
 def _jouer(arg):
-    camion, drone, seed = arg
+    camion, drone, seed, alea = arg
     pd = PolitiqueDroneRL.charger(drone) if drone and os.path.exists(drone) else None
     pc = PolitiqueCamionRL.charger(camion) if camion else None
-    r = episode.jouer(pd, seed, politique_camion=pc)
+    r = episode.jouer(pd, seed, alea_equipe=alea, politique_camion=pc)
     return r["cout"], r["maisons_perdues"], r["cases_brulees"]
 
 
@@ -36,6 +36,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=150)
     ap.add_argument("--debut", type=int, default=1_000_000)
+    ap.add_argument("--alea", action="store_true", help="conditions décalées : équipes de tailles variées")
     ap.add_argument("--drone", default="rl/modeles/drone_im.pt")
     ap.add_argument("--imite", default="rl/modeles/camion_im.pt")
     ap.add_argument("--ppo", default="rl/modeles/camion_ppo.pt")
@@ -48,7 +49,7 @@ def main():
     t0 = time.time()
     with Pool(a.processus, initializer=_init) as pool:
         for nom, chemin in variantes:
-            res[nom] = np.array(pool.map(_jouer, [(chemin, a.drone, s) for s in seeds]))
+            res[nom] = np.array(pool.map(_jouer, [(chemin, a.drone, s, a.alea) for s in seeds]))
             print(f"{nom} : {len(seeds)} parties en {time.time() - t0:.0f}s")
 
     base = res["règles"]

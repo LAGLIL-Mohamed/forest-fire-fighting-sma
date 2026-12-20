@@ -53,8 +53,8 @@ class Critique(nn.Module):
 # ------------------------------------------------------------------
 #  Une partie d'entraînement
 # ------------------------------------------------------------------
-def rollout(pol_c, pol_d, seed, ech, w_ind, max_ticks=episode.MAX_TICKS):
-    sc = episode.tirer_scenario(seed)
+def rollout(pol_c, pol_d, seed, ech, w_ind, alea=False, max_ticks=episode.MAX_TICKS):
+    sc = episode.tirer_scenario(seed, alea)
     C.SCENARIOS["_train"] = sc["foyers"]
     sim = Simulation(equipe=sc["equipe"], scenario="_train", difficulte=sc["difficulte"],
                      seed=seed, politique_drone=pol_d, politique_camion=pol_c)
@@ -160,24 +160,25 @@ def _cerveau(sd):
 
 
 def _tache_rollout(arg):
-    sd, drone_path, seed, base, temp, w_ind, normaliser = arg
+    sd, drone_path, seed, base, temp, w_ind, normaliser, alea = arg
     pol_c = PolitiqueCamionRL(_cerveau(sd), mode="echantillon", trace=True)
     pol_c.temp = temp
     ech = 20.0 / (base + 100.0) if normaliser else 0.02
-    return rollout(pol_c, _pol_drone(drone_path), seed, ech, w_ind)
+    return rollout(pol_c, _pol_drone(drone_path), seed, ech, w_ind, alea)
 
 
 def _tache_cout(arg):
     """sd None = camions en règles."""
-    sd, drone_path, seed = arg
+    sd, drone_path, seed, alea = arg
     pol_c = None if sd is None else PolitiqueCamionRL(_cerveau(sd))
-    return episode.jouer(_pol_drone(drone_path), seed, politique_camion=pol_c)["cout"]
+    return episode.jouer(_pol_drone(drone_path), seed, alea_equipe=alea,
+                         politique_camion=pol_c)["cout"]
 
 
-def bases(pool, seeds, drone_path):
+def bases(pool, seeds, drone_path, alea=False):
     """Coût de la référence (drones figés + camions en règles), mis en cache."""
     nom = os.path.splitext(os.path.basename(drone_path or "regles"))[0]
-    cache = f"rl/modeles/base_{nom}.csv"
+    cache = f"rl/modeles/base_{nom}{'_alea' if alea else ''}.csv"
     d = {}
     if os.path.exists(cache):
         with open(cache, encoding="utf-8") as f:
@@ -186,7 +187,7 @@ def bases(pool, seeds, drone_path):
     manque = [s for s in seeds if s not in d]
     if manque:
         print(f"calcul de la référence sur {len(manque)} seeds...")
-        res = pool.map(_tache_cout, [(None, drone_path, s) for s in manque])
+        res = pool.map(_tache_cout, [(None, drone_path, s, alea) for s in manque])
         d.update(zip(manque, res))
         os.makedirs("rl/modeles", exist_ok=True)
         with open(cache, "w", newline="", encoding="utf-8") as f:
@@ -196,8 +197,8 @@ def bases(pool, seeds, drone_path):
     return d
 
 
-def valider(pool, sd, drone_path, vs, base_val):
-    c = np.array(pool.map(_tache_cout, [(sd, drone_path, s) for s in vs]))
+def valider(pool, sd, drone_path, vs, base_val, alea=False):
+    c = np.array(pool.map(_tache_cout, [(sd, drone_path, s, alea) for s in vs]))
     diff = c - np.array([base_val[s] for s in vs])
     return float(diff.mean()), float(diff.std(ddof=1) / np.sqrt(len(diff))), float(c.mean())
 
@@ -261,6 +262,8 @@ def main():
     ap.add_argument("--ancrage", type=float, default=0.02, help="poids du KL vers le modèle imité")
     ap.add_argument("--w-ind", type=float, default=0.3, help="poids de la récompense individuelle")
     ap.add_argument("--pas-normaliser", action="store_true")
+    ap.add_argument("--equipe-alea", action="store_true", help="équipes de tailles variées")
+    ap.add_argument("--difficiles", action="store_true", help="seeds où les règles perdent le plus")
     ap.add_argument("--val-seeds", type=int, default=60)
     ap.add_argument("--val-periode", type=int, default=5)
     ap.add_argument("--drone", default="rl/modeles/drone_im.pt")
@@ -293,10 +296,14 @@ def main():
         w = csv.writer(f)
         w.writerow(["it", "proxy_train", "n_cible", "n_eau", "loss_pi", "loss_v", "entropie",
                     "kl", "val_diff", "val_se", "secondes"])
-        base_tr = bases(pool, pool_seeds, a.drone)
-        base_val = bases(pool, vs, a.drone)
+        base_tr = bases(pool, pool_seeds, a.drone, a.equipe_alea)
+        base_val = bases(pool, vs, a.drone, a.equipe_alea)
+        tirables = pool_seeds
+        if a.difficiles:
+            med = np.median([base_tr[s] for s in pool_seeds])
+            tirables = [s for s in pool_seeds if base_tr[s] >= med]
 
-        d0, se0, _ = valider(pool, etat(), a.drone, vs, base_val)
+        d0, se0, _ = valider(pool, etat(), a.drone, vs, base_val, a.equipe_alea)
         print(f"départ (modèle imité) : différence vs règles {d0:+.1f} ± {se0:.1f}")
         meilleur = d0
         PolitiqueCamionRL(cerveau).sauver(a.sortie)
@@ -304,9 +311,9 @@ def main():
         for it in range(1, a.iterations + 1):
             t0 = time.time()
             sd = etat()
-            seeds = rng.choice(pool_seeds, a.episodes, replace=False)
+            seeds = rng.choice(tirables, a.episodes, replace=False)
             res = pool.map(_tache_rollout, [
-                (sd, a.drone, int(s), base_tr[int(s)], a.temp, a.w_ind, not a.pas_normaliser)
+                (sd, a.drone, int(s), base_tr[int(s)], a.temp, a.w_ind, not a.pas_normaliser, a.equipe_alea)
                 for s in seeds])
             data = {k: fusion(res, k) for k in KINDS if sum(len(r[k]["A"]) for r in res) > 0}
             l_pi, l_v, ent, kl = mise_a_jour(cerveau, ref, critique, opt, data, a)
@@ -315,7 +322,7 @@ def main():
             ne = sum(len(r["eau"]["A"]) for r in res)
             vd = vse = ""
             if it % a.val_periode == 0:
-                vd, vse, _ = valider(pool, etat(), a.drone, vs, base_val)
+                vd, vse, _ = valider(pool, etat(), a.drone, vs, base_val, a.equipe_alea)
                 if vd < meilleur:
                     meilleur = vd
                     PolitiqueCamionRL(cerveau).sauver(a.sortie)
