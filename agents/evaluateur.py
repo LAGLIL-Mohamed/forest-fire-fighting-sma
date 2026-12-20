@@ -6,6 +6,7 @@ from collections import deque
 import numpy as np
 
 import config as C
+from rl.obs_evaluateur import observation
 
 P = C.EVAL
 ABONNEMENTS = {"INFORM:front", "INFORM:nouvelles_cases",
@@ -17,7 +18,8 @@ def _cheb(a, b):
 
 
 class Evaluateur:
-    def __init__(self, agent_id="Evaluateur_1", bus=None, chef_id="Chef_1"):
+    def __init__(self, agent_id="Evaluateur_1", bus=None, chef_id="Chef_1", predicteur=None,
+                 fusion="max", cerveau=None):
         self.id = agent_id
         self.bus = bus
         self.chef_id = chef_id
@@ -45,6 +47,16 @@ class Evaluateur:
         self.hum_vu = None            # tick de cette observation
         self.pluie = False
         self.hist_int = deque(maxlen=4)   # cartes d'intensité connue, tous les PERIODE_ENVOI ticks
+
+        # Prédicteur de feu appris (rl/cerveau_evaluateur.PredicteurFeu) ; None = risque des règles.
+        self.predicteur = predicteur
+        self.fusion = fusion          # "max" : max(règles, CNN) ; "cnn" : CNN seul
+        self.proba = None             # dernière carte (T, T) : probabilité de brûler dans ~15 ticks
+        # Cerveau appris (rl/agent_evaluateur.PolitiqueEvaluateur) : score, besoin, risque et
+        # alertes viennent du modèle. None = règles d'origine.
+        self.cerveau = cerveau
+        if cerveau is not None:
+            cerveau.reinit()
 
     # ------------------------------------------------------------
     def _type_zone(self, cell, terrain, env):
@@ -106,11 +118,14 @@ class Evaluateur:
         for cell in [c for c, e in self._eteintes.items() if e <= self.tick]:
             del self._eteintes[cell]
 
+        # Historique puis prédiction AVANT l'envoi (l'historique ne sert qu'au prédicteur :
+        # sans prédicteur, le comportement est identique aux règles d'origine).
+        if self.altitude is not None and self.tick % P["PERIODE_ENVOI"] == 0:
+            self.hist_int.append(self._carte_intensite())
+            self._predire()
         if (changement or self.tick % P["PERIODE_ENVOI"] == 0) and \
                 (self.zones_prioritaires or self._a_envoye_non_vide):
             self._envoyer_priorites()
-        if self.altitude is not None and self.tick % P["PERIODE_ENVOI"] == 0:
-            self.hist_int.append(self._carte_intensite())
 
     # ------------------------------------------------------------
     def _charger_carte(self, env):
@@ -133,6 +148,34 @@ class Evaluateur:
             t = ter.get(cell)
             if t is not None and t >= 0:
                 self.terrain[y, x] = t
+
+    def _predire(self):
+        """Prédicteur appris : probabilité de brûler pour chaque case (carte CONNUE uniquement)."""
+        if self.cerveau is not None:
+            self.cerveau.preparer(self)
+            self.proba = self.cerveau.proba
+            return
+        if self.predicteur is None:
+            return
+        if not self.zones_prioritaires:
+            self.proba = None
+            return
+        self.proba = self.predicteur.predire(observation(self)[None])[0]
+
+    def _menaces_appris(self, comps):
+        """Menace des maisons par le prédicteur : {indice de composante: (risque, maison)}.
+        Le risque est la probabilité prédite (calibrée) qu'une maison brûle ; elle est attribuée
+        au foyer connu le plus proche (la géométrie sert seulement à désigner le foyer)."""
+        res = {}
+        for h in self.maisons:
+            x, y = h
+            if self.terrain[y, x] != 2 or h in self.zones_prioritaires:
+                continue
+            p = float(self.proba[y, x])
+            _, i = min((min(_cheb(c, h) for c in comp), i) for i, comp in enumerate(comps))
+            if p > res.get(i, (0.0, None))[0]:
+                res[i] = (p, h)
+        return res
 
     def _carte_intensite(self):
         m = np.zeros(self.altitude.shape, dtype=np.float32)
@@ -179,7 +222,7 @@ class Evaluateur:
                 meilleur, maison = r, h
         return meilleur, maison
     
-    def _info_foyer(self, fid, comp):
+    def _info_foyer(self, fid, comp, menace=None):
         zones = self.zones_prioritaires
         n = len(comp)
         intens = sum(zones[c]["intensite"] for c in comp)
@@ -196,7 +239,13 @@ class Evaluateur:
         hist.append((self.tick, n))
         croissance = (max(0, n - hist[0][1]) / max(1, hist[0][1])
                       if len(hist) > 1 else 0.0)
-        risque, maison = self._risque_maisons(bord)
+        regles = self._risque_maisons(bord)
+        if menace is None:
+            risque, maison = regles
+        elif self.fusion == "max":
+            risque, maison = max(regles, menace, key=lambda t: t[0])
+        else:
+            risque, maison = menace
 
         if nb_maisons:
             s = P["SCORE_MAISON"] + P["POIDS_MAISONS_FEU"] * (nb_maisons - 1)
@@ -238,7 +287,15 @@ class Evaluateur:
         self._foyers_prec = {fid: set(c) for fid, c in attribues}
         for fid in [f for f in self._hist if f not in self._foyers_prec]:
             del self._hist[fid]
-        return [self._info_foyer(fid, comp) for fid, comp in attribues]
+        if self.cerveau is not None and self.cerveau.pret() and attribues:
+            # règles calculées pour référence (étiquettes d'imitation) ; le cerveau en décide
+            infos = [self._info_foyer(fid, comp) for fid, comp in attribues]
+            return self.cerveau.appliquer(self, [comp for _, comp in attribues], infos)
+        menaces = None
+        if self.predicteur is not None and self.proba is not None and attribues:
+            menaces = self._menaces_appris([comp for _, comp in attribues])
+        return [self._info_foyer(fid, comp, None if menaces is None else menaces.get(i, (0.0, None)))
+                for i, (fid, comp) in enumerate(attribues)]
 
     def _envoyer_priorites(self):
         if not self.bus:
@@ -251,8 +308,13 @@ class Evaluateur:
             "performative": "INFORM", "sender": self.id, "receiver": self.chef_id,
             "content": {"type": "priorites", "foyers": foyers},
             "timestamp": self.tick})
-        menaces = sorted((f for f in foyers if f["risque"] >= P["SEUIL_ALERTE"]),
-                key=lambda f: -f["risque"])[:P["MAX_ALERTES"]]
+        if self.cerveau is not None and self.cerveau.mode == "appris":
+            menaces = sorted((f for f in foyers if f.get("alerte", 0.0) > 0.5
+                              and f.get("maison") is not None),
+                             key=lambda f: -f["alerte"])[:P["MAX_ALERTES"]]
+        else:
+            menaces = sorted((f for f in foyers if f["risque"] >= P["SEUIL_ALERTE"]),
+                             key=lambda f: -f["risque"])[:P["MAX_ALERTES"]]
         for f in menaces:
             self.bus.envoyer({
                 "performative": "INFORM", "sender": self.id, "receiver": "broadcast",

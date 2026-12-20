@@ -36,6 +36,13 @@ class PredicteurFeu(nn.Module):
         return self.sortie(self.blocs(h)).squeeze(1)
 
     @torch.no_grad()
+    def caracteristiques(self, x):
+        """x (B, N_CANAUX, T, T) -> (cartes de caractéristiques (B, largeur, T, T), logits (B, T, T))."""
+        self.eval()
+        F = self.blocs(torch.relu(self.entree(x)))
+        return F, self.sortie(F).squeeze(1)
+
+    @torch.no_grad()
     def predire(self, X, lot=256):
         """X numpy (N, N_CANAUX, T, T) -> probabilités numpy (N, T, T)."""
         self.eval()

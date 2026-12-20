@@ -35,12 +35,15 @@ def tirer_scenario(seed, alea_equipe=False):
     }
 
 
-def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_camion=None):
+def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_camion=None,
+          predicteur_eval=None, fusion_eval="max", cerveau_eval=None):
     sc = tirer_scenario(seed, alea_equipe)
     C.SCENARIOS["_train"] = sc["foyers"]
     sim = Simulation(equipe=sc["equipe"], scenario="_train", difficulte=sc["difficulte"],
                      seed=seed, politique_drone=politique,
-                     politique_camion=politique_camion)
+                     politique_camion=politique_camion,
+                     predicteur_eval=predicteur_eval, fusion_eval=fusion_eval,
+                     cerveau_eval=cerveau_eval)
     sim.feux_auto_periode = 0
     sim.definir_vent(sc["vent"])
     env = sim.env
