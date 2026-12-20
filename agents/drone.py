@@ -53,6 +53,7 @@ DELTA_INTENSITE   = 10.0
 PERIODE_FRONT_CALME = 9
 BONUS_ORPHELIN    = 40.0
 DUREE_ORPHELIN    = 15
+PERIODE_METEO     = 3      # envoi à l'Évaluateur de l'humidité / terrain / pluie vus
 
 ABONNEMENTS = {"INFORM:front", "INFORM:nouvelles_cases", "INFORM:feux_disparus",
                "INFORM:visites_recentes", "CLAIM", "REQUEST"}
@@ -157,13 +158,17 @@ class Drone:
         self._front_envoye = {}                         # D5 : delta
 
         self._disparues = []
+        self._meteo = {}               # cell -> (humidité, terrain) vus depuis le dernier envoi
+        self.pluie = False
         self.messages_sortants = []
 
     # ================================================================
     #  1. Perception et mémoire
     # ================================================================
     def percevoir(self, env):
-        return env.percevoir(self.x, self.y, self.RAYON)
+        p = env.percevoir(self.x, self.y, self.RAYON)
+        p["pluie"] = bool(getattr(env, "pluie", False))
+        return p
 
     def mettre_a_jour_carte(self, perception):
         nouvelles = []
@@ -177,6 +182,8 @@ class Drone:
             self.carte.terrain_connu[y, x] = t
         for (x, y), h in perception.get("humidite", {}).items():
             self.carte.humidite_connue[y, x] = h
+            self._meteo[(x, y)] = (float(h), int(perception["terrain"].get((x, y), -1)))
+        self.pluie = bool(perception.get("pluie", False))
 
         for c in perception["cases_vues"]:
             if c not in perception["feux"]:
@@ -646,12 +653,25 @@ class Drone:
         if recentes:
             self._msg("INFORM", "broadcast", {"type": "visites_recentes", "visites": recentes})
 
+    def _partager_meteo(self):
+        """INFORM meteo : humidité, terrain et pluie observés. Seul l'Évaluateur s'y abonne
+        (les autres agents ne reçoivent rien de plus : leur comportement est inchangé)."""
+        if not self._meteo:
+            return
+        hum = {c: h for c, (h, t) in self._meteo.items()}
+        ter = {c: t for c, (h, t) in self._meteo.items()}
+        self._meteo = {}
+        self._msg("INFORM", "broadcast", {"type": "meteo", "humidite": hum,
+                                          "terrain": ter, "pluie": self.pluie})
+
     def preparer_messages(self):
         if self.tick % DUREE_VISITES_PARTAGE == 0:
             self._partager_visites()
         if self.tick % PERIODE_REEVALUATION == 0:
             self._partager_front()
             self._partager_maisons()
+        if self.tick % PERIODE_METEO == 0:
+            self._partager_meteo()
         msgs, self.messages_sortants = self.messages_sortants, []
         for m in msgs:
             m["pos"] = (self.x, self.y)

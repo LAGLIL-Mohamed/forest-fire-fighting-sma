@@ -3,11 +3,13 @@ FOYERS (E1), score avec vent / croissance / confiance (E2, E7), journalise (E9).
 import math
 from collections import deque
 
+import numpy as np
+
 import config as C
 
 P = C.EVAL
 ABONNEMENTS = {"INFORM:front", "INFORM:nouvelles_cases",
-               "INFORM:feux_disparus", "INFORM:maisons"}
+               "INFORM:feux_disparus", "INFORM:maisons", "INFORM:meteo"}
 
 
 def _cheb(a, b):
@@ -35,6 +37,15 @@ class Evaluateur:
         self.foyers = []
         self.journal = deque(maxlen=200)
 
+        # Carte connue (E10) : relief + terrain de base fournis au départ ;
+        # humidité, terrain observé et pluie reçus des drones (message "meteo").
+        self.altitude = None
+        self.terrain = None           # 0 cendre, 1 forêt, 2 maison, 3 eau, 4 base
+        self.humidite = None          # dernière humidité reçue (NaN = jamais vue)
+        self.hum_vu = None            # tick de cette observation
+        self.pluie = False
+        self.hist_int = deque(maxlen=4)   # cartes d'intensité connue, tous les PERIODE_ENVOI ticks
+
     # ------------------------------------------------------------
     def _type_zone(self, cell, terrain, env):
         t = terrain.get(cell)
@@ -45,6 +56,8 @@ class Evaluateur:
     def etape(self, env, messages_recus):
         self.tick += 1
         changement = False
+        if self.altitude is None and env is not None:
+            self._charger_carte(env)
         for msg in messages_recus:
             if msg.get("performative") != "INFORM":
                 continue
@@ -72,6 +85,8 @@ class Evaluateur:
                         z.update(type=typ, intensite=float(intensite), vu=self.tick)
             elif t == "maisons":
                 self.maisons.update(tuple(c) for c in content.get("cases", ()))
+            elif t == "meteo":
+                self._recevoir_meteo(content)
             elif t == "feux_disparus":
                 for cell in content.get("cases", ()):
                     if self.zones_prioritaires.pop(tuple(cell), None) is not None:
@@ -94,8 +109,37 @@ class Evaluateur:
         if (changement or self.tick % P["PERIODE_ENVOI"] == 0) and \
                 (self.zones_prioritaires or self._a_envoye_non_vide):
             self._envoyer_priorites()
+        if self.altitude is not None and self.tick % P["PERIODE_ENVOI"] == 0:
+            self.hist_int.append(self._carte_intensite())
 
     # ------------------------------------------------------------
+    def _charger_carte(self, env):
+        """Carte de la forêt connue dès le départ : relief + terrain de base."""
+        T = env.taille
+        self.altitude = env.altitude.astype(np.float32).copy()
+        self.terrain = env.type_terrain.copy()
+        self.humidite = np.full((T, T), np.nan, dtype=np.float32)
+        self.hum_vu = np.full((T, T), -1, dtype=int)
+
+    def _recevoir_meteo(self, content):
+        if self.humidite is None:
+            return
+        self.pluie = bool(content.get("pluie", False))
+        ter = content.get("terrain", {}) or {}
+        for cell, h in (content.get("humidite", {}) or {}).items():
+            x, y = cell
+            self.humidite[y, x] = h
+            self.hum_vu[y, x] = self.tick
+            t = ter.get(cell)
+            if t is not None and t >= 0:
+                self.terrain[y, x] = t
+
+    def _carte_intensite(self):
+        m = np.zeros(self.altitude.shape, dtype=np.float32)
+        for (x, y), z in self.zones_prioritaires.items():
+            m[y, x] = z["intensite"]
+        return m
+
     def _composantes(self):
         restant = set(self.zones_prioritaires)
         comps = []
