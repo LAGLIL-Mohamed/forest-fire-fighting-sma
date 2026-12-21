@@ -92,6 +92,15 @@ class Simulation:
             if politique is not None:
                 politique.appliquer(c)
 
+    def definir_cerveaux(self, cerveau_eval, politique_chef):
+        """Évaluateur et Chef appris (None = règles). S'applique aussi aux agents déjà en jeu."""
+        self.cerveau_eval = cerveau_eval
+        self.politique_chef = politique_chef
+        self.evaluateur.cerveau = cerveau_eval
+        if cerveau_eval is not None:
+            cerveau_eval.reinit()
+        self.chef.cerveau = politique_chef
+
     # ---------------- Équipe dynamique ----------------
     def _centre_quadrant(self, i):
         T = self.taille

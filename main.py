@@ -1,3 +1,4 @@
+import os
 import sys
 
 import pygame
@@ -7,25 +8,71 @@ from simulation import Simulation
 from vue_pygame import VuePygame
 from logger import SimLogger
 
+# Modèles utilisés par --tout (tous les agents appris). Ceux qui manquent sont ignorés.
+MODELES_TOUT = {
+    "drone": "rl/modeles/drone_im.pt",
+    "camion": "rl/modeles/camion_dag.pt",
+    "evaluateur": "rl/modeles/evaluateur_foyers.pt",
+    "predicteur": "rl/modeles/evaluateur_cnn.pt",
+    "chef": "rl/modeles/chef_cfp_im.pt",
+}
+
+
+def _arg(nom, defaut=None):
+    if nom in sys.argv:
+        i = sys.argv.index(nom)
+        if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--"):
+            return sys.argv[i + 1]
+    return defaut
+
+
+def _existe(chemin, role):
+    if chemin and os.path.exists(chemin):
+        return True
+    if chemin:
+        print(f"[IA] {role} : fichier introuvable ({chemin}) -> règles d'origine")
+    return False
+
 
 def charger_politique():
-    """python main.py --politique rl/modeles/ppo.pt   (ou un .npz de l'ancienne version)"""
-    if "--politique" in sys.argv:
-        chemin = sys.argv[sys.argv.index("--politique") + 1]
-        if chemin.endswith(".pt"):
-            from rl.agent_drone import PolitiqueDroneRL
-            return PolitiqueDroneRL.charger(chemin)
-        from rl.politiques import PolitiqueDrone
-        return PolitiqueDrone.charger(chemin)
-    return None
+    """python main.py --politique rl/modeles/drone_im.pt   (ou un .npz de l'ancienne version)"""
+    chemin = _arg("--politique", MODELES_TOUT["drone"] if "--tout" in sys.argv else None)
+    if not _existe(chemin, "drones"):
+        return None
+    if chemin.endswith(".pt"):
+        from rl.agent_drone import PolitiqueDroneRL
+        return PolitiqueDroneRL.charger(chemin)
+    from rl.politiques import PolitiqueDrone
+    return PolitiqueDrone.charger(chemin)
 
 
 def charger_politique_camion():
-    """python main.py --camion rl/modeles/camion_im.pt"""
-    if "--camion" in sys.argv:
-        from rl.agent_camion import PolitiqueCamionRL
-        return PolitiqueCamionRL.charger(sys.argv[sys.argv.index("--camion") + 1])
-    return None
+    """python main.py --camion rl/modeles/camion_dag.pt"""
+    chemin = _arg("--camion", MODELES_TOUT["camion"] if "--tout" in sys.argv else None)
+    if not _existe(chemin, "camions"):
+        return None
+    from rl.agent_camion import PolitiqueCamionRL
+    return PolitiqueCamionRL.charger(chemin)
+
+
+def charger_cerveau_evaluateur():
+    """python main.py --evaluateur rl/modeles/evaluateur_foyers.pt [--predicteur rl/modeles/evaluateur_cnn.pt]"""
+    tout = "--tout" in sys.argv
+    chemin = _arg("--evaluateur", MODELES_TOUT["evaluateur"] if tout else None)
+    pred = _arg("--predicteur", MODELES_TOUT["predicteur"])
+    if not (_existe(chemin, "Évaluateur") and _existe(pred, "prédicteur de feu")):
+        return None
+    from rl.agent_evaluateur import PolitiqueEvaluateur
+    return PolitiqueEvaluateur.charger(chemin, pred)
+
+
+def charger_politique_chef():
+    """python main.py --chef rl/modeles/chef_cfp_im.pt"""
+    chemin = _arg("--chef", MODELES_TOUT["chef"] if "--tout" in sys.argv else None)
+    if not _existe(chemin, "Chef"):
+        return None
+    from rl.agent_chef import PolitiqueChef
+    return PolitiqueChef.charger(chemin)
 
 
 def executer(action, sim, etat):
@@ -59,11 +106,21 @@ def executer(action, sim, etat):
         sim.basculer_chef()
     elif nature == "politique":
         if etat.get("pol_apprise") is None:
-            print("Aucune politique chargée (lancer avec --politique fichier.npz)")
+            print("Aucune politique de drones chargée (lancer avec --politique fichier.pt ou --tout)")
         else:
             utilise = sim.politique_drone is not None
             sim.definir_politique(None if utilise else etat["pol_apprise"])
             print("Drones :", "règles d'origine" if utilise else "politique apprise")
+    elif nature == "cerveaux":
+        if etat.get("cerveau_eval") is None and etat.get("pol_chef") is None:
+            print("Aucun Évaluateur/Chef appris chargé (lancer avec --evaluateur, --chef ou --tout)")
+        else:
+            utilise = sim.cerveau_eval is not None or sim.politique_chef is not None
+            if utilise:
+                sim.definir_cerveaux(None, None)
+            else:
+                sim.definir_cerveaux(etat["cerveau_eval"], etat["pol_chef"])
+            print("Évaluateur et Chef :", "règles d'origine" if utilise else "modèles appris")
     elif nature == "pause":
         etat["pause"] = not etat["pause"]
     elif nature == "pas":
@@ -96,6 +153,7 @@ def action_clavier(event):
         pygame.K_4: "diff:Extrême",
         pygame.K_x: "chef",          # coupe / rétablit le Chef (test du mode autonome)
         pygame.K_k: "politique",     # bascule règles / politique apprise des drones
+        pygame.K_j: "cerveaux",      # bascule règles / modèles appris de l'Évaluateur et du Chef
     }
     return table.get(event.key)
 
@@ -103,11 +161,19 @@ def action_clavier(event):
 def main():
     logger = SimLogger("simulation_log.txt", console=False)
     pol = charger_politique()
+    cerveau_eval = charger_cerveau_evaluateur()
+    pol_chef = charger_politique_chef()
     sim = Simulation(logger=logger, politique_drone=pol,
-                     politique_camion=charger_politique_camion())
+                     politique_camion=charger_politique_camion(),
+                     cerveau_eval=cerveau_eval, politique_chef=pol_chef)
+    print("Agents appris :",
+          ", ".join(n for n, v in (("drones", sim.politique_drone), ("camions", sim.politique_camion),
+                                   ("Évaluateur", sim.cerveau_eval), ("Chef", sim.politique_chef))
+                    if v is not None) or "aucun (règles d'origine)")
     vue = VuePygame(C.TAILLE, C.TAILLE_CASE)
 
-    etat = {"pause": False, "vitesse": C.VITESSE_INITIALE, "pol_apprise": pol}
+    etat = {"pause": False, "vitesse": C.VITESSE_INITIALE, "pol_apprise": pol,
+            "cerveau_eval": cerveau_eval, "pol_chef": pol_chef}
     temps = 0
     en_cours = True
 
