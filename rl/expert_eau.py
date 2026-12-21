@@ -3,8 +3,10 @@
 Le simulateur est le professeur. En cours de partie (camions = modèle de base, tout le reste en règles/modèles
 figés), on copie l'état juste avant une décision d'eau. Sur cette copie, pour CHAQUE option, on force la décision
 puis on rejoue H ticks avec plusieurs futurs aléatoires (les mêmes pour toutes les options) : on obtient le coût
-de chaque option. Le modèle apprend alors à MINIMISER le coût attendu (pas à copier un professeur) ; un ancrage KL
-vers le modèle de base limite la dérive.
+de chaque option. La tête « eau » apprend à PRÉDIRE l'avantage de chaque option (coût moyen de l'état moins coût de l'option,
+régression sur des étiquettes bruitées mais sans biais) ; en jeu, elle choisit l'option au meilleur avantage prédit.
+(Un premier essai par minimisation directe du coût attendu avec ancrage KL n'apprenait rien : la tête imitée est
+saturée, ses probabilités valent 0 ou 1 et le gradient s'annule.)
 
 L'amélioration est mesurée HORS LIGNE sur des parties jamais vues (coût de l'option choisie par le modèle contre
 celle du modèle de base, sur les mêmes états), sans biais de sélection : les coûts de test n'ont servi ni à
@@ -33,7 +35,8 @@ from rl import episode
 from rl.agent_camion import PolitiqueCamionRL
 from rl.agent_drone import PolitiqueDroneRL
 from rl.borne_chef import valeur, _se
-from rl.obs_camion import desc_eau, contexte, N_EAU, N_GC, OPTIONS_EAU
+from rl.cerveau import Tete
+from rl.obs_camion import desc_eau, contexte, N_EAU, N_GC
 
 K_OPT = 4
 
@@ -153,17 +156,13 @@ def collecter(debut, n, a):
     return [torch.from_numpy(v) for v in (X, G, M, Cm, B)]
 
 
-def perte(net, ref, X, G, M, Cm, scale, beta):
+def perte(net, X, G, M, Cm, scale):
+    """Régression : le score de chaque option vise son avantage (coût moyen de l'état - coût de l'option)/échelle."""
     lg = net.eau(X, G, M)
-    lp = Fn.log_softmax(lg, -1)
-    with torch.no_grad():
-        lr = Fn.log_softmax(ref.eau(X, G, M), -1)
-    p = lp.exp()
     mf = M.float()
     cm = (Cm * mf).sum(1, keepdim=True) / mf.sum(1, keepdim=True)
-    cout = (p * (Cm - cm) / scale * mf).sum(1).mean()
-    kl = (p * (lp - lr) * mf).sum(1).mean()
-    return cout + beta * kl, float(cout), float(kl)
+    cible = -(Cm - cm) / scale
+    return (((lg - cible) ** 2) * mf).sum() / mf.sum()
 
 
 def evaluer(net, X, G, M, Cm, B):
@@ -188,8 +187,7 @@ def main():
     ap.add_argument("--pas", type=int, default=7, help="ticks minimum entre deux copies")
     ap.add_argument("--horizon", type=int, default=60)
     ap.add_argument("--reps", type=int, default=3, help="futurs aléatoires par option")
-    ap.add_argument("--beta", type=float, default=0.1, help="poids de l'ancrage KL")
-    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--epochs", type=int, default=150)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--pas-alea", action="store_true")
     ap.add_argument("--drone", default="rl/modeles/drone_im.pt")
@@ -205,34 +203,31 @@ def main():
 
     pol = PolitiqueCamionRL.charger(a.base)
     net = pol.cerveau
-    ref = copy.deepcopy(net)
-    for p in ref.parameters():
-        p.requires_grad_(False)
+    torch.manual_seed(0)
     for p in net.parameters():
         p.requires_grad_(False)
-    for p in net.eau.parameters():
-        p.requires_grad_(True)
+    net.eau = Tete(N_EAU, N_GC)          # nouvelle tête (la tête imitée est saturée) ; la tête « cible » reste celle du modèle de base
     X, G, M, Cm, B = tr
     mf = M.float()
     ecart = (Cm - (Cm * mf).sum(1, keepdim=True) / mf.sum(1, keepdim=True))[M]
     scale = float(ecart.std()) + 1e-6
-    opt = torch.optim.Adam(net.eau.parameters(), lr=a.lr)
+    opt = torch.optim.Adam(net.eau.parameters(), lr=a.lr, weight_decay=1e-4)
     meilleur, etat = 1e9, None
     for ep in range(1, a.epochs + 1):
         net.train()
         perm = torch.randperm(len(G))
-        for i in range(0, len(perm), 128):
-            j = perm[i:i + 128]
+        for i in range(0, len(perm), 64):
+            j = perm[i:i + 64]
             opt.zero_grad()
-            perte(net, ref, X[j], G[j], M[j], Cm[j], scale, a.beta)[0].backward()
+            perte(net, X[j], G[j], M[j], Cm[j], scale).backward()
             opt.step()
         net.eval()
         with torch.no_grad():
-            pv = float(perte(net, ref, *va[:4], scale, a.beta)[0])
+            pv = float(perte(net, *va[:4], scale))
         if pv < meilleur:
             meilleur, etat = pv, {k: v.clone() for k, v in net.eau.state_dict().items()}
         if ep % 10 == 0 or ep == 1:
-            print(f"époque {ep:3d} | perte val {pv:.4f}{'  <- meilleur' if pv == meilleur else ''}")
+            print(f"époque {ep:3d} | erreur de prédiction val {pv:.4f}{'  <- meilleur' if pv == meilleur else ''}")
     net.eau.load_state_dict(etat)
     net.eval()
 
@@ -241,7 +236,7 @@ def main():
     for nom, d in (("entraînement", tr), ("validation", va), ("TEST (non biaisé)", te)):
         diff, oracle, chg = evaluer(net, *d[:4], d[4])
         print(f"  {nom:18s}: {diff.mean():+.2f} ± {_se(diff):.2f} par décision "
-              f"(modèle ≠ base dans {100 * chg:.0f} % des cas ; meilleure option possible : {oracle.mean():+.2f})")
+              f"(modèle ≠ base dans {100 * chg:.0f} % des cas ; meilleure option, estimation optimiste : {oracle.mean():+.2f})")
     PolitiqueCamionRL(net).sauver(a.sortie)
     print(f"\n-> {a.sortie}")
 

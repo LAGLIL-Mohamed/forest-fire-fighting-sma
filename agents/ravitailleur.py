@@ -38,6 +38,7 @@ class Ravitailleur:
             self.bus.enregistrer_agent(self.id, ABONNEMENTS)
 
         self.tick = 0
+        self.agent_rl = None           # None = règles. Sinon politique apprise (rl/agent_rav.py)
         self.etat = "EN_ATTENTE"
         self.reservoir_eau = CAPACITE_MAX
         self.capacite_max = CAPACITE_MAX
@@ -193,17 +194,37 @@ class Ravitailleur:
             del self.camions_actifs[k]
 
     def _etat_en_attente(self):
+        agent = getattr(self, "agent_rl", None)
+        opts = ["rien"]
         if self.file_attente:
-            if self.reservoir_eau > SEUIL_EAU_COURSE:
-                self._prendre_prochain()
-            else:
-                self._aller_au_lac()
-        elif self.reservoir_eau < self.capacite_max:
+            opts.append("servir")
+        if self.reservoir_eau < self.capacite_max:
+            opts.append("lac")
+        regles = self._choix_regles_attente()
+        if agent is None:
+            choix = regles
+        else:
+            choix = opts[agent.choisir(self, opts, opts.index(regles))]
+        if choix == "servir":
+            self._prendre_prochain()
+        elif choix == "lac":
             self._aller_au_lac()
         else:
-            wp = self._position_attente()
-            if wp is not None and (self.x, self.y) != wp:
-                self._avancer_vers(wp)
+            self._se_positionner()
+
+    def _choix_regles_attente(self):
+        """Règle d'origine : servir si l'eau suffit, sinon remplir, sinon se positionner."""
+        if self.file_attente:
+            return "servir" if self.reservoir_eau > SEUIL_EAU_COURSE else "lac"
+        if self.reservoir_eau < self.capacite_max:
+            return "lac"
+        return "rien"
+
+    def _se_positionner(self):
+        """R3/R7 : entre le lac et le foyer actif, hors de portée du feu."""
+        wp = self._position_attente()
+        if wp is not None and (self.x, self.y) != wp:
+            self._avancer_vers(wp)
 
     def _position_attente(self):
         """R3/R7 : entre le lac et le foyer actif, hors de portée du feu."""
@@ -232,16 +253,22 @@ class Ravitailleur:
 
     def _prendre_prochain(self):
         pos = (self.x, self.y)
-        idx = [k for k, e in enumerate(self.file_attente)
-               if not self._claim_adverse(e["id"], e["pos"])]
-        if not idx:
+        cands = [k for k, e in enumerate(self.file_attente)
+                 if not self._claim_adverse(e["id"], e["pos"])]
+        if not cands:
             return
 
-        def cout(k):
-            e = self.file_attente[k]
-            return (cheb(pos, e["pos"]) - POIDS_ATTENTE * (self.tick - e["depuis"]), k)
+        def cout(j):
+            e = self.file_attente[cands[j]]
+            return (cheb(pos, e["pos"]) - POIDS_ATTENTE * (self.tick - e["depuis"]), j)
 
-        self.cible_camion = self.file_attente.pop(min(idx, key=cout))
+        # Règle d'origine : le camion le plus proche, moins un bonus d'attente.
+        regles = min(range(len(cands)), key=cout)
+        agent = getattr(self, "agent_rl", None)
+        j = regles
+        if agent is not None and hasattr(agent, "choisir_camion"):
+            j = agent.choisir_camion(self, cands, regles)
+        self.cible_camion = self.file_attente.pop(cands[j])
         self._demarrer_navigation(self.cible_camion["pos"])
         self._envoyer_claim()
         self.etat = "EN_ROUTE"

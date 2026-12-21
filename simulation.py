@@ -21,7 +21,7 @@ class Simulation:
     def __init__(self, taille=C.TAILLE, equipe=None, scenario="Un foyer",
                  difficulte="Normal", seed=None, logger=None, politique_drone=None,
                  politique_camion=None, predicteur_eval=None, fusion_eval="max",
-                 cerveau_eval=None, politique_chef=None):
+                 cerveau_eval=None, politique_chef=None, politique_ravitailleur=None):
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
@@ -29,6 +29,7 @@ class Simulation:
         self.logger = logger
         self.politique_drone = politique_drone      # None = règles d'origine
         self.politique_camion = politique_camion    # None = règles d'origine
+        self.politique_ravitailleur = politique_ravitailleur   # None = règles d'origine
         self.predicteur_eval = predicteur_eval      # None = risque des règles (Évaluateur)
         self.politique_chef = politique_chef        # None = Chef à règles
         self.cerveau_eval = cerveau_eval            # None = Évaluateur à règles
@@ -92,6 +93,14 @@ class Simulation:
             if politique is not None:
                 politique.appliquer(c)
 
+    def definir_politique_ravitailleur(self, politique):
+        """None = règles d'origine."""
+        self.politique_ravitailleur = politique
+        for r in self.ravitailleurs:
+            r.agent_rl = None
+            if politique is not None:
+                politique.appliquer(r)
+
     def definir_cerveaux(self, cerveau_eval, politique_chef):
         """Évaluateur et Chef appris (None = règles). S'applique aussi aux agents déjà en jeu."""
         self.cerveau_eval = cerveau_eval
@@ -130,6 +139,8 @@ class Simulation:
         elif type_ == "ravitailleurs":
             self.ravitailleurs.append(Ravitailleur(f"Rav_{i + 1}", bx, by, self.taille,
                                                    C.LAC_POS, self.bus))
+            if self.politique_ravitailleur is not None:
+                self.politique_ravitailleur.appliquer(self.ravitailleurs[-1])
 
     def _retirer(self, type_):
         liste = getattr(self, type_)

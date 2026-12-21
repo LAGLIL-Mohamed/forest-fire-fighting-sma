@@ -37,14 +37,15 @@ def tirer_scenario(seed, alea_equipe=False):
 
 def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_camion=None,
           predicteur_eval=None, fusion_eval="max", cerveau_eval=None,
-          politique_chef=None):
+          politique_chef=None, politique_ravitailleur=None):
     sc = tirer_scenario(seed, alea_equipe)
     C.SCENARIOS["_train"] = sc["foyers"]
     sim = Simulation(equipe=sc["equipe"], scenario="_train", difficulte=sc["difficulte"],
                      seed=seed, politique_drone=politique,
                      politique_camion=politique_camion,
                      predicteur_eval=predicteur_eval, fusion_eval=fusion_eval,
-                     cerveau_eval=cerveau_eval, politique_chef=politique_chef)
+                     cerveau_eval=cerveau_eval, politique_chef=politique_chef,
+                     politique_ravitailleur=politique_ravitailleur)
     sim.feux_auto_periode = 0
     sim.definir_vent(sc["vent"])
     env = sim.env
@@ -53,6 +54,7 @@ def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_cam
 
     departs = sorted(sc["departs_tardifs"])
     integrale, calme, t_det = 0.0, 0, None
+    attente_eau = 0
     conn_somme, conn_n = 0.0, 0
     t = 0
     for t in range(1, max_ticks + 1):
@@ -60,6 +62,7 @@ def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_cam
             departs.pop(0)
             env.ajouter_feu_aleatoire()
         sim.step()
+        attente_eau += sum(1 for c in sim.camions if c.etat == "DEMANDE_EAU")
         brule = env.feu_intensite > 0
         n = int(brule.sum())
         integrale += n
@@ -89,4 +92,5 @@ def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_cam
     return {"cout": float(cout), "cases_brulees": float(s["cases_brulees"]),
             "maisons_perdues": float(perdues), "delai_det": float(delai),
             "ignorance": float(ignorance), "crashs": float(s["drones_crashes"]),
-            "eteintes": float(s["cases_eteintes"]), "ticks": float(t)}
+            "eteintes": float(s["cases_eteintes"]), "ticks": float(t),
+            "eau_livree": float(s["eau_livree"]), "attente_eau": float(attente_eau)}
