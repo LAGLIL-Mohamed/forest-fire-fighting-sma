@@ -9,10 +9,11 @@ P = C.CHEF
 
 
 class ChefUnite:
-    def __init__(self, chef_id="Chef_1", bus=None, evaluateur_id="Evaluateur_1"):
+    def __init__(self, chef_id="Chef_1", bus=None, evaluateur_id="Evaluateur_1", cerveau=None):
         self.id = chef_id
         self.bus = bus
         self.evaluateur_id = evaluateur_id
+        self.cerveau = cerveau         # rl/agent_chef.PolitiqueChef ; None = règles d'origine
         if self.bus is not None:
             self.bus.enregistrer_agent(self.id, ())
         self.tick = 0
@@ -100,7 +101,8 @@ class ChefUnite:
         d = content.get("distance", 10 ** 6)
         m["offres"].append({"agent": sender, "distance": d,
                             "cout": content.get("cout", d),
-                            "eau": content.get("eau", 0.0)})
+                            "eau": content.get("eau", 0.0),
+                            "position": content.get("position")})
 
     def _recevoir_refus(self, sender, content):
         fid = content.get("foyer")
@@ -158,12 +160,26 @@ class ChefUnite:
                 and fid not in self._quarantaine
                 and self.tick - self._derniere_cfp.get(fid, -10 ** 6) >= P["PERIODE_RELANCE"])
 
+    def _peut_cfp(self, fid):
+        """Contraintes de protocole (pas de décision) : pas de mission en cours, pas en quarantaine,
+        délai de relance écoulé."""
+        return (fid not in self.missions_actives and fid not in self._quarantaine
+                and self.tick - self._derniere_cfp.get(fid, -10 ** 6) >= P["PERIODE_RELANCE"])
+
     def _lancer_cfp(self):
-        for fid, info in sorted(self.priorites.items(),
-                                key=lambda kv: (-kv[1]["score"], kv[0])):
-            if not self._eligible(fid, info):
-                continue
-            manque = info["besoin"] - len(self.agents_assignes.get(fid, ()))
+        ordre = sorted(self.priorites.items(), key=lambda kv: (-kv[1]["score"], kv[0]))
+        demandes = None
+        if self.cerveau is not None and self.cerveau.cfp_pret():
+            # le modèle décide, pour chaque foyer candidat : lancer ou non, et combien de camions
+            demandes = self.cerveau.decider_cfp(
+                self, [(f, i) for f, i in ordre if self._peut_cfp(f)])
+        for fid, info in ordre:
+            if demandes is None:
+                if not self._eligible(fid, info):
+                    continue
+                manque = info["besoin"] - len(self.agents_assignes.get(fid, ()))
+            else:
+                manque = demandes.get(fid, 0)
             if manque <= 0:
                 continue
             self.missions_actives[fid] = {"tick_debut": self.tick, "offres": [], "n": manque}
@@ -188,7 +204,10 @@ class ChefUnite:
                 (o for o in m["offres"] if o["agent"] not in occupes
                  and (fid, o["agent"]) not in self._blacklist),
                 key=lambda o: (o["cout"], -o["eau"], o["agent"]))
-            gagnants = {o["agent"] for o in valides[:m["n"]]}
+            if self.cerveau is not None and len(valides) > m["n"]:
+                gagnants = set(self.cerveau.choisir(self, fid, m, valides))   # le modèle choisit
+            else:
+                gagnants = {o["agent"] for o in valides[:m["n"]]}
             for o in m["offres"]:
                 if o["agent"] in gagnants and fid in self.priorites:
                     self._envoyer("ACCEPT-PROPOSAL", o["agent"], self._contenu_foyer(fid))

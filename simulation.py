@@ -21,7 +21,7 @@ class Simulation:
     def __init__(self, taille=C.TAILLE, equipe=None, scenario="Un foyer",
                  difficulte="Normal", seed=None, logger=None, politique_drone=None,
                  politique_camion=None, predicteur_eval=None, fusion_eval="max",
-                 cerveau_eval=None):
+                 cerveau_eval=None, politique_chef=None):
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
@@ -30,6 +30,7 @@ class Simulation:
         self.politique_drone = politique_drone      # None = règles d'origine
         self.politique_camion = politique_camion    # None = règles d'origine
         self.predicteur_eval = predicteur_eval      # None = risque des règles (Évaluateur)
+        self.politique_chef = politique_chef        # None = Chef à règles
         self.cerveau_eval = cerveau_eval            # None = Évaluateur à règles
         self.fusion_eval = fusion_eval              # "max" (règles, CNN) ou "cnn"
         self.scenarios = list(C.SCENARIOS)
@@ -60,7 +61,8 @@ class Simulation:
                                      predicteur=self.predicteur_eval,
                                      fusion=self.fusion_eval,
                                      cerveau=self.cerveau_eval)
-        self.chef = ChefUnite("Chef_1", bus=self.bus, evaluateur_id="Evaluateur_1")
+        self.chef = ChefUnite("Chef_1", bus=self.bus, evaluateur_id="Evaluateur_1",
+                              cerveau=self.politique_chef)
         self.drones, self.camions, self.ravitailleurs = [], [], []
         self._cpt = {"drones": 0, "camions": 0, "ravitailleurs": 0}
         for type_, n in equipe.items():
