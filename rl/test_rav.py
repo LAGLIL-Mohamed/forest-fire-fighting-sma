@@ -19,7 +19,7 @@ from rl import episode, stats_comparaison
 from rl.agent_rav import PolitiqueRavRL
 from rl.agent_drone import PolitiqueDroneRL
 
-EXTRA = ("eau livrée", "attente camions")
+EXTRA = ("eau livrée", "attente camions", "eau départ lac")
 
 
 def _init():
@@ -31,7 +31,8 @@ def _jouer(arg):
     pd = PolitiqueDroneRL.charger(drone) if drone and os.path.exists(drone) else None
     pr = PolitiqueRavRL.charger(modele) if modele else None
     r = episode.jouer(pd, seed, alea_equipe=alea, politique_ravitailleur=pr)
-    return r["cout"], r["maisons_perdues"], r["cases_brulees"], r["eau_livree"], r["attente_eau"]
+    return (r["cout"], r["maisons_perdues"], r["cases_brulees"], r["eau_livree"],
+            r["attente_eau"], r["eau_depart_lac"])
 
 
 def main():

@@ -26,9 +26,22 @@ class EvaluateurStub:
         bus.enregistrer_agent(self.id)
 
     def publier(self, zones, tick):
+        foyers = []
+        for cell, info in zones.items():
+            cell = tuple(cell)
+            score = float(info.get("score", 10))
+            cases = [tuple(c) for c in info.get("cases", [cell])]
+            foyers.append({
+                "id": f"F_{cell[0]}_{cell[1]}", "centre": cell,
+                "taille": len(cases), "intensite": score, "score": score,
+                "type": info.get("type", "FORET"),
+                "cases": cases, "bord": [tuple(c) for c in info.get("bord", cases)],
+                "besoin": info.get("besoin", 1),
+                "risque": 0.0, "croissance": 0.0, "confiance": 1.0,
+                "maison": None})
         self.bus.envoyer({"performative": "INFORM", "sender": self.id,
                           "receiver": "Chef_1", "timestamp": tick,
-                          "content": {"type": "priorites", "zones": zones}})
+                          "content": {"type": "priorites", "foyers": foyers}})
 
     @staticmethod
     def depuis_env(env, nb=10):

@@ -6,7 +6,10 @@ from collections import defaultdict, deque
 import config as C
 
 P = C.CHEF
-
+# Constantes exposées pour les tests (valeurs par défaut de config.CHEF)
+DELAI_COLLECTE_OFFRES = P["DELAI_COLLECTE_OFFRES"]
+MAX_ABANDONS_ZONE = P["MAX_ABANDONS_FOYER"]
+PERIODE_RELANCE = P["PERIODE_RELANCE"]
 
 class ChefUnite:
     def __init__(self, chef_id="Chef_1", bus=None, evaluateur_id="Evaluateur_1", cerveau=None):

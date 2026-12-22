@@ -1,5 +1,11 @@
 """Ravitailleur : anticipe (R1), claims de camion entre ravitailleurs (R2),
-position d'attente sûre (R3, R7), position réactualisée (R4), transfert étalé (R6)."""
+position d'attente sûre (R3, R7), position réactualisée (R4), transfert étalé (R6).
+
+Trois décisions peuvent être apprises (rl/agent_rav.py), le reste reste en règles :
+  - quoi faire en attente : « rien » / « servir » / « lac »   (`_etat_en_attente`)
+  - quel camion de la file servir                             (`_prendre_prochain`)
+  - combien remplir avant de quitter le lac                   (`_etat_remplissage`)
+"""
 import math
 
 import config as C
@@ -10,7 +16,9 @@ TAUX_REMPLISSAGE = C.RAVITAILLEUR["TAUX_REMPLISSAGE"]
 DEBIT_TRANSFERT  = C.RAVITAILLEUR["DEBIT_TRANSFERT"]
 TRANSFERT_MAX    = 100.0
 BESOIN_DEFAUT    = 100.0
-SEUIL_EAU_COURSE = 50.0
+SEUIL_EAU_COURSE = 40.0      # eau minimale pour aller servir un camion
+SEUIL_DEPART_LAC = 240.0     # la règle de secours ne quitte le lac qu'à 80 %
+EAU_URGENCE      = 10.0      # camion presque à sec : on part même avant d'être plein
 PORTEE_TRANSFERT = 1
 RAYON_PERCEPTION = 2
 PATIENCE_BLOCAGE = 12
@@ -45,7 +53,7 @@ class Ravitailleur:
 
         self.cible_camion = None
         self.file_attente = []
-        self.camions_actifs = {}       # id -> {pos, foyer, tick}
+        self.camions_actifs = {}       # id -> {pos, foyer, tick, eau}
         self.claims_camions = {}       # camion -> (émetteur, expire, clé)
         self._servis = {}
         self._evites = {}
@@ -58,6 +66,7 @@ class Ravitailleur:
         self.messages_sortants = []
         self.nb_livraisons = 0
         self.eau_livree = 0.0
+        self.departs_lac = []          # eau du réservoir à chaque départ du lac (contrôle)
 
     # ---------------- Perception ----------------
     def _percevoir(self, env):
@@ -95,7 +104,8 @@ class Ravitailleur:
         if len(pos) != 2:
             return
         self.camions_actifs[sender] = {"pos": pos, "tick": self.tick,
-                                       "foyer": tuple(content.get("foyer") or pos)}
+                                       "foyer": tuple(content.get("foyer") or pos),
+                                       "eau": float(content.get("eau", BESOIN_DEFAUT))}
         if content.get("eau", 100.0) <= NIVEAU_ANTICIPATION:       # R1 : on anticipe
             self._recevoir_requete(sender, {"position": pos, "eau": content["eau"],
                                             "capacite": content.get("capacite", 100.0)})
@@ -113,15 +123,16 @@ class Ravitailleur:
         else:
             besoin = BESOIN_DEFAUT
         besoin = min(besoin, TRANSFERT_MAX)
+        eau = float(content.get("eau", BESOIN_DEFAUT))
         if self.cible_camion and self.cible_camion["id"] == sender:
-            self.cible_camion.update(pos=pos, tick=self.tick, besoin=besoin)   # R4
+            self.cible_camion.update(pos=pos, tick=self.tick, besoin=besoin, eau=eau)   # R4
             return
         for e in self.file_attente:
             if e["id"] == sender:
-                e.update(pos=pos, tick=self.tick, besoin=besoin)
+                e.update(pos=pos, tick=self.tick, besoin=besoin, eau=eau)
                 return
         self.file_attente.append({"id": sender, "pos": pos, "tick": self.tick,
-                                  "depuis": self.tick, "besoin": besoin})
+                                  "depuis": self.tick, "besoin": besoin, "eau": eau})
 
     # ---------------- Claims entre ravitailleurs (R2) ----------------
     def _ma_cle(self, pos):
@@ -193,14 +204,30 @@ class Ravitailleur:
         for k in [k for k, a in self.camions_actifs.items() if self.tick - a["tick"] > 40]:
             del self.camions_actifs[k]
 
+    # ---------------- Aides de décision ----------------
+    def _peut_servir(self):
+        """Servir n'a de sens qu'avec assez d'eau pour le camion."""
+        return bool(self.file_attente) and self.reservoir_eau >= SEUIL_EAU_COURSE
+
+    def _camion_urgent(self):
+        """Un camion de la file est presque à sec : ne pas attendre le plein."""
+        return any(e.get("eau", BESOIN_DEFAUT) <= EAU_URGENCE for e in self.file_attente)
+
+    def moyenne_depart_lac(self):
+        """Eau moyenne au départ du lac (0 si aucun départ). Sert au contrôle."""
+        return sum(self.departs_lac) / len(self.departs_lac) if self.departs_lac else 0.0
+
+    # ---------------- EN_ATTENTE ----------------
     def _etat_en_attente(self):
-        agent = getattr(self, "agent_rl", None)
+        regles = self._choix_regles_attente()
         opts = ["rien"]
-        if self.file_attente:
+        if self._peut_servir():
             opts.append("servir")
         if self.reservoir_eau < self.capacite_max:
             opts.append("lac")
-        regles = self._choix_regles_attente()
+        if regles not in opts:                 # ne jamais proposer une option impossible
+            regles = "lac" if "lac" in opts else "rien"
+        agent = getattr(self, "agent_rl", None)
         if agent is None:
             choix = regles
         else:
@@ -214,9 +241,9 @@ class Ravitailleur:
 
     def _choix_regles_attente(self):
         """Règle d'origine : servir si l'eau suffit, sinon remplir, sinon se positionner."""
-        if self.file_attente:
-            return "servir" if self.reservoir_eau > SEUIL_EAU_COURSE else "lac"
-        if self.reservoir_eau < self.capacite_max:
+        if self._peut_servir():
+            return "servir"
+        if self.file_attente or self.reservoir_eau < self.capacite_max:
             return "lac"
         return "rien"
 
@@ -251,6 +278,7 @@ class Ravitailleur:
             return p
         return None
 
+    # ---------------- Choix du camion ----------------
     def _prendre_prochain(self):
         pos = (self.x, self.y)
         cands = [k for k, e in enumerate(self.file_attente)
@@ -282,6 +310,7 @@ class Ravitailleur:
         self.cible_camion = None
         self.etat = "EN_ATTENTE"
 
+    # ---------------- EN_ROUTE ----------------
     def _etat_en_route(self):
         c = self.cible_camion
         if self.tick - c["tick"] > DELAI_PEREMPTION_REQUETE \
@@ -301,6 +330,7 @@ class Ravitailleur:
             self._envoyer_claim()
         self._avancer_vers(c["pos"], PORTEE_TRANSFERT)
 
+    # ---------------- RAVITAILLEMENT ----------------
     def _etat_ravitaillement(self):
         """R6 : transfert étalé sur plusieurs ticks (débit limité)."""
         c = self.cible_camion
@@ -323,6 +353,7 @@ class Ravitailleur:
             self.cible_camion = None
             self.etat = "EN_ATTENTE"
 
+    # ---------------- RETOUR_LAC ----------------
     def _etat_retour_lac(self):
         if self._eau_adjacente():
             self.etat = "REMPLISSAGE"
@@ -333,6 +364,19 @@ class Ravitailleur:
         if not self._avancer_vers(self.position_lac, self.portee_lac):
             self.portee_lac = max(1, self.portee_lac - 1)
 
+    # ---------------- REMPLISSAGE ----------------
+    def _regles_depart_lac(self):
+        """Règle de secours : partir quand la file attend et que le réservoir est plein.
+
+        Sans cette règle, le ravitailleur quittait le lac dès 50 d'eau, d'où un réservoir
+        à 10-25 % et des allers-retours permanents.
+        """
+        if not self.file_attente:
+            return False
+        if self.reservoir_eau >= SEUIL_DEPART_LAC:
+            return True
+        return self._camion_urgent() and self._peut_servir()
+
     def _etat_remplissage(self):
         if not self._eau_adjacente():
             self.etat = "RETOUR_LAC"
@@ -340,11 +384,26 @@ class Ravitailleur:
         self.reservoir_eau = min(self.capacite_max, self.reservoir_eau + TAUX_REMPLISSAGE)
         if self.reservoir_eau >= self.capacite_max:
             self.etat = "EN_ATTENTE"
-        elif self.file_attente and self.reservoir_eau > SEUIL_EAU_COURSE:
+            return
+        agent = getattr(self, "agent_rl", None)
+        if agent is None or not hasattr(agent, "choisir_depart_lac"):
+            partir = self._regles_depart_lac()
+        else:
+            # Décision apprise : combien remplir avant de repartir vers les camions.
+            opts = ["rester", "partir"]
+            i_regles = 1 if self._regles_depart_lac() else 0
+            partir = opts[agent.choisir_depart_lac(self, opts, i_regles)] == "partir"
+            # Garde-fou : jamais quitter le lac sans de quoi servir un camion.
+            if partir and self.reservoir_eau < SEUIL_EAU_COURSE:
+                partir = False
+        if partir and self.file_attente:
+            self.departs_lac.append(self.reservoir_eau)
             self.etat = "EN_ATTENTE"
 
     def get_log_info(self):
         cible = self.cible_camion["id"] if self.cible_camion else "None"
         return (f"  -> {self.id} | Pos:({self.x:2d},{self.y:2d}) "
                 f"| {self.etat:14s} | Eau:{self.reservoir_eau:5.1f} "
-                f"| File:{len(self.file_attente)} | Cible:{cible}")
+                f"| File:{len(self.file_attente)} | Cible:{cible} "
+                f"| Départ lac moy:{self.moyenne_depart_lac():5.1f} "
+                f"({len(self.departs_lac)})")

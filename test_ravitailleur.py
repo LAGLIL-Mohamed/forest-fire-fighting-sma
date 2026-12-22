@@ -15,7 +15,8 @@ from environnement import EnvironnementIntelligent
 from message_bus import MessageBus
 from agents.camion import Camion
 from agents.chef_unite import ChefUnite
-from agents.ravitailleur import Ravitailleur, DELAI_PEREMPTION_REQUETE
+from agents.ravitailleur import (Ravitailleur, DELAI_PEREMPTION_REQUETE,
+                                SEUIL_DEPART_LAC, SEUIL_EAU_COURSE)
 from test_chef import EvaluateurStub
 
 LAC = (7, 22)
@@ -102,21 +103,43 @@ def test_requete_mise_en_route():
 
 def test_transfert_et_retour_lac():
     """Transfert min(réservoir, 100) sans jeter d'eau ; file vide + réservoir
-    non plein -> RETOUR_LAC, puis REMPLISSAGE jusqu'à 200."""
+    non plein -> RETOUR_LAC, puis remplissage jusqu'au réservoir plein."""
     w = Monde(stubs=[(8, 8)])
-    w.run(20, until=lambda: w.stubs[0].recus)
-    assert w.stubs[0].recus[0][1] == 100.0
-    assert w.rav.reservoir_eau == 100.0, "ni 200 (rien retiré) ni 0 (tout vidé)"
-    # le camion lit l'INFORM un tick après l'envoi : le Ravitailleur a déjà
-    # enchaîné EN_ATTENTE -> RETOUR_LAC (file vide, réserve non pleine)
+    w.run(40, until=lambda: sum(q for _, q in w.stubs[0].recus) >= 100.0)
+    total = sum(q for _, q in w.stubs[0].recus)
+    assert total == 100.0, f"{total} livrés (100 attendus)"
+    assert w.rav.reservoir_eau == 200.0, "ni 300 (rien retiré) ni 0 (tout vidé)"
+    assert all(q <= 40.0 for _, q in w.stubs[0].recus), \
+        f"transfert non étalé : {w.stubs[0].recus}"
     assert w.rav.etat in ("EN_ATTENTE", "RETOUR_LAC"), w.rav.etat
     w.step()
-    assert w.rav.etat == "RETOUR_LAC", w.rav.etat
-    w.run(60, until=lambda: w.rav.reservoir_eau >= 200)
-    assert w.rav.reservoir_eau == 200.0 and "REMPLISSAGE" in w.etats
+    assert w.rav.etat in ("RETOUR_LAC", "REMPLISSAGE"), w.rav.etat
+    w.run(80, until=lambda: w.rav.reservoir_eau >= w.rav.capacite_max)
+    assert w.rav.reservoir_eau == 300.0 and "REMPLISSAGE" in w.etats, w.rav.reservoir_eau
     w.step()
-    assert w.rav.etat == "EN_ATTENTE"
-    print("[OK] Transfert 100 (réserve 200 -> 100), retour au lac, remplissage -> 200")
+    assert w.rav.etat == "EN_ATTENTE", w.rav.etat
+    print("[OK] Transfert étalé 100 (40/tick), réserve 200, retour au lac, remplissage jusqu'à 300")
+
+
+def test_remplit_avant_de_partir():
+    """La file attend mais le réservoir est bas : le Ravitailleur reste au lac, se
+    remplit, et ne repart qu'avec au moins SEUIL_DEPART_LAC d'eau.
+
+    C'est le défaut vu en jeu : il quittait le lac à 10-25 % et faisait des
+    allers-retours sans fin."""
+    w = Monde(stubs=[(25, 25)])
+    w.rav.reservoir_eau = 30.0   # < SEUIL_EAU_COURSE : trop bas pour partir servir
+    w.run(60, until=lambda: w.rav.etat == "REMPLISSAGE")
+    assert w.rav.etat == "REMPLISSAGE", w.rav.etat
+    n_avant = w.tick
+    w.run(80, until=lambda: w.rav.etat == "EN_ROUTE")
+    assert w.rav.etat == "EN_ROUTE", f"il ne repart pas vers le camion : {w.rav.etat}"
+    assert w.tick - n_avant >= 4, "il est reparti sans remplir"
+    assert w.rav.departs_lac, "aucun départ du lac enregistré"
+    assert w.rav.departs_lac[-1] >= SEUIL_DEPART_LAC, w.rav.departs_lac
+    assert w.rav.moyenne_depart_lac() >= SEUIL_EAU_COURSE
+    print(f"[OK] Reste au lac, repart à {w.rav.departs_lac[-1]:.0f} d'eau "
+          f"({w.tick - n_avant} ticks de remplissage)")
 
 
 def test_plus_proche_en_premier():
@@ -135,16 +158,18 @@ def test_reserve_basse_lac_puis_reprise():
     (même si la file n'est pas vide), remplissage, reprise de la file."""
     w = Monde(stubs=[(13, 13), (20, 10)])
     w.rav.reservoir_eau = 100.0
-    w.run(120, until=lambda: all(not s.besoin for s in w.stubs))
+    w.run(200, until=lambda: w.rav.nb_livraisons >= 2
+          and all(not s.besoin for s in w.stubs))
     assert all(not s.besoin for s in w.stubs), "file non vidée"
-    assert w.stubs[0].recus[0][1] == 100.0
+    assert sum(q for _, q in w.stubs[0].recus) == 100.0
     assert "RETOUR_LAC" in w.etats and "REMPLISSAGE" in w.etats, \
         "doit être passé par le lac entre les deux livraisons"
-    assert w.stubs[1].recus[0][1] > 50.0, w.stubs[1].recus
+    eau2 = sum(q for _, q in w.stubs[1].recus)
+    assert eau2 > 50.0, w.stubs[1].recus
     # le lac a bien été visité AVANT la 2e livraison
     t2 = w.stubs[1].recus[0][0]
     assert any(e == "REMPLISSAGE" for e in w.etats[:t2])
-    print(f"[OK] Réserve vide -> lac -> reprise de la file (2e livraison : {w.stubs[1].recus[0][1]:.0f} d'eau)")
+    print(f"[OK] Réserve vide -> lac -> reprise de la file (2e livraison : {eau2:.0f} d'eau)")
 
 
 def test_pas_de_doublon():
@@ -184,7 +209,9 @@ def test_camion_reel():
     cell = (10, 10)
     w.env.feu_intensite[cell[1], cell[0]] = 100.0
     w.bus.envoyer({"performative": "ACCEPT-PROPOSAL", "sender": "Chef_1",
-                   "receiver": camion.id, "content": {"cell": cell}})
+                   "receiver": camion.id,
+                   "content": {"foyer": "F1", "centre": cell,
+                               "cases": [cell], "bord": [cell]}})
     etats = []
     for _ in range(60):
         w.tick += 1
@@ -218,19 +245,24 @@ def test_boucle_complete():
     camions = [Camion(f"Camion_{i + 1}", x, y, 30, w.env.base_centre, w.bus)
                for i, (x, y) in enumerate([(13, 13), (13, 17), (17, 13)])]
     for c in camions:
-        c.eau = 30.0                           # à sec après 3 ticks d'arrosage
+        c.eau = 60.0                           # juste au-dessus du seuil de repli
     zones = [(6, 6), (24, 6), (15, 25)]
+    foyers = {}
     for x, y in zones:
-        w.env.feu_intensite[y, x] = 100.0
+        cases = [(x, y), (x, y + 1)]           # 2 cases : le camion tombe à sec
+        for cx, cy in cases:
+            w.env.feu_intensite[cy, cx] = 100.0
+        foyers[(x, y)] = {"score": 100, "type": "FORET",
+                          "cases": cases, "bord": cases}
     eteintes, etats_rav = set(), set()
     for _ in range(400):
         w.tick += 1
-        evalu.publier(EvaluateurStub.depuis_env(w.env), w.tick)
+        evalu.publier(foyers, w.tick)
         agents = [chef.etape()] + [c.etape(w.env) for c in camions] + [w.rav.etape(w.env)]
         for msgs in agents:
             for m in msgs:
                 if m["performative"] == "INFORM" and m["content"].get("type") == "feu_eteint":
-                    eteintes.add(tuple(m["content"]["cell"]))
+                    eteintes.update(tuple(c) for c in m["content"].get("cells", []))
                 w.bus.envoyer(m)
         etats_rav.add(w.rav.etat)
         assert all(c.eau >= 0 for c in camions)
@@ -247,6 +279,7 @@ def test_boucle_complete():
 if __name__ == "__main__":
     test_requete_mise_en_route()
     test_transfert_et_retour_lac()
+    test_remplit_avant_de_partir()
     test_plus_proche_en_premier()
     test_reserve_basse_lac_puis_reprise()
     test_pas_de_doublon()

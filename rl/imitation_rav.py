@@ -1,6 +1,7 @@
-"""Étape 1 (ravitailleur) : imitation des deux règles.
+"""Étape 1 (ravitailleur) : imitation des trois règles.
   - quoi faire en attente (rien / servir / lac)
   - quel camion servir dans la file (règle distance - 0.2 x attente)
+  - combien remplir avant de quitter le lac (rester / partir)
 
   python -m rl.imitation_rav --parties 300 --epochs 30
 À lancer depuis la racine du projet, avant rl.ppo_rav.
@@ -23,9 +24,10 @@ from rl.agent_rav import PolitiqueRavRL
 from rl.agent_drone import PolitiqueDroneRL
 from rl.cerveau_rav import CerveauRav
 from rl.obs import K_MAX
-from rl.obs_rav import N_GR, N_RC, N_RP
+from rl.obs_rav import N_GR, N_RC, N_RD, N_RP
 
 NOM_OPTIONS = ("rien", "servir", "lac")
+NOM_OPTIONS_LAC = ("rester", "partir")
 
 
 def _init():
@@ -106,8 +108,9 @@ def main():
         traces = pool.map(_collecter, [(s, a.drone) for s in seeds])
         trace = [t for tr in traces for t in tr]
         n_att = sum(1 for t in trace if t.get("kind", "attente") == "attente")
+        n_lac = sum(1 for t in trace if t.get("kind") == "lac")
         print(f"{len(trace)} décisions collectées en {time.time() - t0:.0f}s "
-              f"(attente {n_att}, camion {len(trace) - n_att})")
+              f"(attente {n_att}, camion {len(trace) - n_att - n_lac}, lac {n_lac})")
 
         datos = tenseurs(trace, "attente", N_RP)
         A = datos[3]
@@ -115,9 +118,16 @@ def main():
             if len(A):
                 print(f"  option {nom:7s} : {100 * (A == j).float().mean().item():5.1f}% des décisions")
 
+        lac = tenseurs(trace, "lac", N_RD)
+        if len(lac[3]):
+            for j, nom in enumerate(NOM_OPTIONS_LAC):
+                print(f"  lac {nom:7s} : {100 * (lac[3] == j).float().mean().item():5.1f}% "
+                      f"des décisions")
+
         cerveau = CerveauRav()
         entrainer_tete(cerveau.action, datos, a.epochs, "attente")
         entrainer_tete(cerveau.camion, tenseurs(trace, "camion", N_RC), a.epochs, "camion")
+        entrainer_tete(cerveau.lac, lac, a.epochs, "lac")
         PolitiqueRavRL(cerveau).sauver(a.sortie)
         print("modèle sauvegardé :", a.sortie)
 

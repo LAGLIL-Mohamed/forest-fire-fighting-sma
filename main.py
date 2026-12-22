@@ -12,6 +12,7 @@ from logger import SimLogger
 MODELES_TOUT = {
     "drone": "rl/modeles/drone_im.pt",
     "camion": "rl/modeles/camion_dag.pt",
+    "ravitailleur": "rl/modeles/rav_ppo.pt",
     "evaluateur": "rl/modeles/evaluateur_foyers.pt",
     "predicteur": "rl/modeles/evaluateur_cnn.pt",
     "chef": "rl/modeles/chef_cfp_im.pt",
@@ -75,6 +76,15 @@ def charger_politique_chef():
     return PolitiqueChef.charger(chemin)
 
 
+def charger_politique_ravitailleur():
+    """python main.py --rav rl/modeles/rav_ppo.pt"""
+    chemin = _arg("--rav", MODELES_TOUT["ravitailleur"] if "--tout" in sys.argv else None)
+    if not _existe(chemin, "ravitailleurs"):
+        return None
+    from rl.agent_rav import PolitiqueRavRL
+    return PolitiqueRavRL.charger(chemin)
+
+
 def executer(action, sim, etat):
     """Applique une action venue d'un bouton ou du clavier."""
     if not action:
@@ -111,6 +121,13 @@ def executer(action, sim, etat):
             utilise = sim.politique_drone is not None
             sim.definir_politique(None if utilise else etat["pol_apprise"])
             print("Drones :", "règles d'origine" if utilise else "politique apprise")
+    elif nature == "ravitailleur":
+        if etat.get("pol_rav") is None:
+            print("Aucune politique de ravitailleurs chargée (lancer avec --rav fichier.pt ou --tout)")
+        else:
+            utilise = sim.politique_ravitailleur is not None
+            sim.definir_politique_ravitailleur(None if utilise else etat["pol_rav"])
+            print("Ravitailleurs :", "règles d'origine" if utilise else "politique apprise")
     elif nature == "cerveaux":
         if etat.get("cerveau_eval") is None and etat.get("pol_chef") is None:
             print("Aucun Évaluateur/Chef appris chargé (lancer avec --evaluateur, --chef ou --tout)")
@@ -154,6 +171,7 @@ def action_clavier(event):
         pygame.K_x: "chef",          # coupe / rétablit le Chef (test du mode autonome)
         pygame.K_k: "politique",     # bascule règles / politique apprise des drones
         pygame.K_j: "cerveaux",      # bascule règles / modèles appris de l'Évaluateur et du Chef
+        pygame.K_l: "ravitailleur",  # bascule règles / politique apprise des ravitailleurs
     }
     return table.get(event.key)
 
@@ -163,16 +181,20 @@ def main():
     pol = charger_politique()
     cerveau_eval = charger_cerveau_evaluateur()
     pol_chef = charger_politique_chef()
+    pol_rav = charger_politique_ravitailleur()
     sim = Simulation(logger=logger, politique_drone=pol,
                      politique_camion=charger_politique_camion(),
+                     politique_ravitailleur=pol_rav,
                      cerveau_eval=cerveau_eval, politique_chef=pol_chef)
     print("Agents appris :",
           ", ".join(n for n, v in (("drones", sim.politique_drone), ("camions", sim.politique_camion),
+                                   ("ravitailleurs", sim.politique_ravitailleur),
                                    ("Évaluateur", sim.cerveau_eval), ("Chef", sim.politique_chef))
                     if v is not None) or "aucun (règles d'origine)")
     vue = VuePygame(C.TAILLE, C.TAILLE_CASE)
 
     etat = {"pause": False, "vitesse": C.VITESSE_INITIALE, "pol_apprise": pol,
+            "pol_rav": pol_rav,
             "cerveau_eval": cerveau_eval, "pol_chef": pol_chef}
     temps = 0
     en_cours = True

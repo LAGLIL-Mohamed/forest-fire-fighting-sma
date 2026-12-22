@@ -1,12 +1,4 @@
-"""Politique RL du ravitailleur, branchée sur agents/ravitailleur.py.
-
-Deux décisions apprises :
-  - `choisir`        : quoi faire en attente (rien / servir / lac) — `_etat_en_attente`
-  - `choisir_camion` : quel camion de la file servir — `_prendre_prochain`
-
-Modes : "regles" (copie la règle + enregistre les décisions, pour l'imitation),
-        "argmax" (production), "echantillon" (entraînement PPO).
-"""
+"""Politique RL du ravitailleur, branchée sur agents/ravitailleur.py."""
 import os
 
 import numpy as np
@@ -15,7 +7,8 @@ from torch.distributions import Categorical
 
 from rl.cerveau_rav import CerveauRav
 from rl.obs import K_MAX
-from rl.obs_rav import contexte, desc_camions, desc_options
+from rl.obs_rav import VERSION as VERSION_OBS
+from rl.obs_rav import contexte, desc_camions, desc_lac, desc_options
 
 
 class PolitiqueRavRL:
@@ -23,7 +16,7 @@ class PolitiqueRavRL:
         self.cerveau = cerveau or CerveauRav()
         self.mode = mode
         self.trace = [] if trace else None
-        self.temp = 1.0                 # température d'échantillonnage (exploration PPO)
+        self.temp = 1.0
 
     @property
     def copie_regles(self):
@@ -33,7 +26,6 @@ class PolitiqueRavRL:
         rav.agent_rl = self
 
     def _choisir_tete(self, tete, X, G, i_regles, kind, rav):
-        """Renvoie l'indice local choisi dans X (0..K_MAX-1) et enregistre la décision."""
         sel = np.arange(min(len(X), K_MAX))
         Xs = X[sel]
         lp = 0.0
@@ -56,21 +48,34 @@ class PolitiqueRavRL:
         return int(sel[a])
 
     def choisir(self, rav, opts, i_regles):
-        """Quoi faire en attente. Renvoie l'indice de l'option choisie dans `opts`."""
         return self._choisir_tete(self.cerveau.action, desc_options(rav, opts),
                                   contexte(rav), i_regles, "attente", rav)
 
     def choisir_camion(self, rav, cands, i_regles):
-        """Quel camion servir. `cands` = indices dans `rav.file_attente`."""
         return self._choisir_tete(self.cerveau.camion, desc_camions(rav, cands),
                                   contexte(rav), i_regles, "camion", rav)
 
+    def choisir_depart_lac(self, rav, opts, i_regles):
+        return self._choisir_tete(self.cerveau.lac, desc_lac(rav, opts),
+                                  contexte(rav), i_regles, "lac", rav)
+
     def sauver(self, chemin):
         os.makedirs(os.path.dirname(chemin) or ".", exist_ok=True)
-        torch.save(self.cerveau.state_dict(), chemin)
+        torch.save({"version_obs": VERSION_OBS, "etat": self.cerveau.state_dict()}, chemin)
 
     @staticmethod
     def charger(chemin, mode="argmax"):
         c = CerveauRav()
-        c.load_state_dict(torch.load(chemin, map_location="cpu"), strict=False)
+        brut = torch.load(chemin, map_location="cpu")
+        sd = brut.get("etat", brut) if isinstance(brut, dict) else brut
+        version = brut.get("version_obs", 1) if isinstance(brut, dict) else 1
+        if version != VERSION_OBS:
+            print(f"[{chemin}] modèle d'observation v{version}, attendu v{VERSION_OBS} : "
+                  f"le ravitailleur reste en règles (à réentraîner).")
+            return None
+        try:
+            c.load_state_dict(sd, strict=True)
+        except RuntimeError as e:
+            print(f"[{chemin}] modèle incompatible ({e}). Ravitailleur en règles.")
+            return None
         return PolitiqueRavRL(c, mode=mode)

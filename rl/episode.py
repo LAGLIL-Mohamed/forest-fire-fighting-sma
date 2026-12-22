@@ -82,6 +82,7 @@ def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_cam
                 break
 
     s = sim.stats()
+    dep = [d for r in sim.ravitailleurs for d in r.departs_lac]
     perdues = s["maisons_initiales"] - s["maisons_restantes"]
     ignorance = 1.0 - (conn_somme / conn_n if conn_n else 1.0)
     delai = t_det if t_det is not None else max_ticks
@@ -93,4 +94,5 @@ def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_cam
             "maisons_perdues": float(perdues), "delai_det": float(delai),
             "ignorance": float(ignorance), "crashs": float(s["drones_crashes"]),
             "eteintes": float(s["cases_eteintes"]), "ticks": float(t),
-            "eau_livree": float(s["eau_livree"]), "attente_eau": float(attente_eau)}
+            "eau_livree": float(s["eau_livree"]), "attente_eau": float(attente_eau),
+            "eau_depart_lac": float(np.mean(dep)) if dep else 0.0}

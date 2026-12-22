@@ -29,7 +29,7 @@ from rl.cerveau_rav import CerveauRav
 from rl.agent_rav import PolitiqueRavRL
 from rl.agent_drone import PolitiqueDroneRL
 from rl.obs import K_MAX
-from rl.obs_rav import N_GR, N_RC, N_RP
+from rl.obs_rav import N_GR, N_RC, N_RD, N_RP
 from rl.ppo_camion import bases            # même référence « règles partout », cache partagé
 from rl.ppo_camion import _init
 
@@ -38,6 +38,7 @@ N_S = N_GR + N_GLOB
 GAMMA = 0.98                     # plus long que le camion : un trajet au lac dure ~30 ticks
 REW_EAU = 0.05                   # gain par unité d'eau livrée
 REW_ATTENTE = 0.02               # pénalité par tick et par camion bloqué en attente
+REW_SEC = 0.02                   # pénalité par camion à sec (réservoir vide)
 
 
 class Critique(nn.Module):
@@ -84,6 +85,7 @@ def rollout(pol_r, pol_d, seed, ech, w_ind, alea=False, max_ticks=episode.MAX_TI
         cams = sim.camions
         nc = max(1, len(cams))
         attente = sum(1 for c in cams if c.etat == "DEMANDE_EAU")
+        sec = sum(1 for c in cams if c.eau <= 0.01)
         gs[t] = [min(n_p, 300) / 100.0, mais_p / mais0, (flam0 - flam_p) / flam0,
                  sum(c.etat == "DISPONIBLE" for c in cams) / nc,
                  sum(c.eau for c in cams) / (100.0 * nc),
@@ -98,7 +100,7 @@ def rollout(pol_r, pol_d, seed, ech, w_ind, alea=False, max_ticks=episode.MAX_TI
         eau = sum(r.eau_livree for r in sim.ravitailleurs)
         r = (flam_p - flam) + 8.0 * (mais_p - mais) + 0.01 * n \
             + 5.0 * (sim.drones_crashes - crash_p)
-        r_ind = REW_EAU * (eau - eau_p) - REW_ATTENTE * attente
+        r_ind = REW_EAU * (eau - eau_p) - REW_ATTENTE * attente - REW_SEC * sec
         proxy += r
         rt[t] = r * ech
         ri[t] = r_ind * ech
@@ -120,24 +122,29 @@ def rollout(pol_r, pol_d, seed, ech, w_ind, alea=False, max_ticks=episode.MAX_TI
     n = len(items)
     X = np.zeros((n, K_MAX, N_RP), np.float32)     # décisions d'attente
     XC = np.zeros((n, K_MAX, N_RC), np.float32)    # choix du camion
+    XD = np.zeros((n, K_MAX, N_RD), np.float32)    # départ du lac
     M = np.zeros((n, K_MAX), bool)
-    KT = np.zeros(n, np.int64)                     # 0 = attente, 1 = camion
+    KT = np.zeros(n, np.int64)                     # 0 = attente, 1 = camion, 2 = lac
     A = np.zeros(n, np.int64)
     LP = np.zeros(n, np.float32)
     S = np.zeros((n, N_S), np.float32)
     R = np.zeros(n, np.float32)
     for i, d in enumerate(items):
         k = len(d["X"])
-        if d.get("kind", "attente") == "camion":
+        kind = d.get("kind", "attente")
+        if kind == "camion":
             KT[i] = 1
             XC[i, :k] = d["X"]
+        elif kind == "lac":
+            KT[i] = 2
+            XD[i, :k] = d["X"]
         else:
             X[i, :k] = d["X"]
         M[i, :k], A[i], LP[i] = True, d["a"], d["lp"]
         S[i] = np.concatenate([d["G"], gs[min(d["t"], T)]])
         R[i] = Gt[min(d["t"], T)] + w_ind * Gi[min(d["t"], T)]
-    return {"proxy": float(proxy), "X": X, "XC": XC, "M": M, "KT": KT, "A": A, "LP": LP,
-            "S": S, "R": R}
+    return {"proxy": float(proxy), "X": X, "XC": XC, "XD": XD, "M": M, "KT": KT,
+            "A": A, "LP": LP, "S": S, "R": R}
 
 
 # ------------------------------------------------------------------
@@ -180,7 +187,7 @@ def valider(pool, sd, drone_path, vs, base_val, alea=False):
 # ------------------------------------------------------------------
 def fusion(res):
     return {k: torch.from_numpy(np.concatenate([r[k] for r in res]))
-            for k in ("X", "XC", "M", "KT", "A", "LP", "S", "R")}
+            for k in ("X", "XC", "XD", "M", "KT", "A", "LP", "S", "R")}
 
 
 def _pertes_tete(tete, rtete, X, M, Gc, A, LP, av, a):
@@ -207,15 +214,19 @@ def mise_a_jour(cerveau, ref, critique, opt, B, a):
         perm = torch.randperm(n)
         tete, rtete = cerveau.action, ref.action
         tcam, rtcam = cerveau.camion, ref.camion
+        tlac, rtlac = cerveau.lac, ref.lac
         for i in range(0, n, a.minibatch):
             ix = perm[i:i + a.minibatch]
             S = B["S"][ix]
             Gc = S[:, :N_GR]
             av, A, LP, M = B["adv"][ix], B["A"][ix], B["LP"][ix], B["M"][ix]
             cam = B["KT"][ix] == 1
+            lac = B["KT"][ix] == 2
+            att = ~cam & ~lac
             l_pi = ent = kl = None
-            for masque, t, rt, X in ((~cam, tete, rtete, B["X"][ix]),
-                                     (cam, tcam, rtcam, B["XC"][ix])):
+            for masque, t, rt, X in ((att, tete, rtete, B["X"][ix]),
+                                     (cam, tcam, rtcam, B["XC"][ix]),
+                                     (lac, tlac, rtlac, B["XD"][ix])):
                 if not bool(masque.any()):
                     continue
                 lp_, en_, kl_ = _pertes_tete(t, rt, X[masque], M[masque], Gc[masque],
@@ -246,7 +257,7 @@ def main():
     ap.add_argument("--entropie", type=float, default=0.01)
     ap.add_argument("--cv", type=float, default=0.5)
     ap.add_argument("--temp", type=float, default=2.0, help="température d'exploration")
-    ap.add_argument("--ancrage", type=float, default=0.05, help="poids du KL vers le modèle imité")
+    ap.add_argument("--ancrage", type=float, default=0.03, help="poids du KL vers le modèle imité")
     ap.add_argument("--w-ind", type=float, default=0.5)
     ap.add_argument("--pas-normaliser", action="store_true")
     ap.add_argument("--equipe-alea", action="store_true", help="équipes de tailles variées")
@@ -262,7 +273,9 @@ def main():
     torch.manual_seed(a.graine)
     rng = np.random.default_rng(a.graine)
     cerveau = CerveauRav()
-    cerveau.load_state_dict(torch.load(a.depart, map_location="cpu"), strict=False)
+    brut = torch.load(a.depart, map_location="cpu")
+    cerveau.load_state_dict(brut.get("etat", brut) if isinstance(brut, dict) else brut,
+                            strict=False)
     ref = copy.deepcopy(cerveau)
     for p in ref.parameters():
         p.requires_grad_(False)
