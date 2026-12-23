@@ -101,6 +101,9 @@ class Camion:
         self.nb_cases_eteintes = 0
         self.ticks_intervention = 0
         self.distance_parcourue = 0
+        # eau reçue des ravitailleurs : utile (demandée ou anticipée) / perdue
+        self.eau_utile = 0.0
+        self.eau_perdue = 0.0
         # négociation entre camions
         self.volontaires = {}          # fid -> {debut, cles, info}
         self.alertes_vues = {}         # fid -> tick
@@ -275,7 +278,15 @@ class Camion:
                 self._terminer_mission()
 
     def _recevoir_eau(self, quantite):
-        self.eau = min(self.capacite_max, self.eau + quantite)
+        avant = self.eau
+        self.eau = min(self.capacite_max, avant + quantite)
+        ajout = self.eau - avant
+        actif = self.etat == "DEMANDE_EAU" or self.foyer is not None or self.defense is not None
+        if actif:
+            self.eau_utile += ajout
+        else:                                          # camion sans mission : eau inutile
+            self.eau_perdue += ajout
+        self.eau_perdue += quantite - ajout            # trop-plein
         if self.etat in ("DEMANDE_EAU", "RECHARGE") and self.eau > SEUIL_EAU_REPRISE:
             self.tick_demande_eau = None
             if self.foyer is not None:
@@ -444,7 +455,7 @@ class Camion:
             ref = self.cible or self.foyer.get("centre") or (self.x, self.y)
             self._envoyer("INFORM", "broadcast", {
                 "type": "niveau_eau", "position": (self.x, self.y), "eau": self.eau,
-                "capacite": self.capacite_max, "foyer": ref})
+                "capacite": self.capacite_max, "foyer": ref, "etat": self.etat})
         if self._eteintes_buf and self.tick % PERIODE_FLUSH == 0:
             self._flush_eteintes()
 
@@ -585,8 +596,6 @@ class Camion:
             self.tick_demande_eau = self.tick
             self._demander_eau()
         else:                                         # trajet direct base ou lac
-            self.etat = "DEMANDE_EAU"
-            self.tick_demande_eau = self.tick
             self._passer_recharge(option)
 
     # ---------------- Eau (C6, R5) ----------------
@@ -600,14 +609,18 @@ class Camion:
         return min(opts, key=lambda o: o[1])
 
     def _entrer_demande_eau(self):
-        self.etat = "DEMANDE_EAU"
-        self.tick_demande_eau = self.tick
-        self._demander_eau()
         src, temps = self._choisir_source()
         if temps <= TEMPS_DIRECT_MAX:        # source proche : inutile d'attendre
             self._passer_recharge(src)
+            return
+        self.etat = "DEMANDE_EAU"
+        self.tick_demande_eau = self.tick
+        self._demander_eau()
 
     def _passer_recharge(self, src=None):
+        if self.etat == "DEMANDE_EAU":       # on renonce à l'attente : on prévient le ravitailleur
+            self._envoyer("INFORM", "broadcast", {"type": "eau_annulee"})
+            self.tick_demande_eau = None
         self.source = src or self._choisir_source()[0]
         self.portee_lac = 3
         self.etat = "RECHARGE"
@@ -642,7 +655,7 @@ class Camion:
     def _demander_eau(self):
         self._envoyer("REQUEST", "broadcast", {
             "type": "eau", "position": (self.x, self.y),
-            "eau": self.eau, "capacite": self.capacite_max})
+            "eau": self.eau, "capacite": self.capacite_max, "etat": self.etat})
 
     # ---------------- Fin de mission ----------------
     def _terminer_mission(self):

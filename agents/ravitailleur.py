@@ -96,6 +96,8 @@ class Ravitailleur:
                 self._recevoir_requete(sender, content)
             elif perf == "INFORM" and t == "niveau_eau":
                 self._recevoir_niveau(sender, content)
+            elif perf == "INFORM" and t == "eau_annulee":
+                self._annuler_requete(sender)
             elif perf == "CLAIM" and t == "rav_claim":
                 self._recevoir_claim(sender, content)
 
@@ -108,7 +110,8 @@ class Ravitailleur:
                                        "eau": float(content.get("eau", BESOIN_DEFAUT))}
         if content.get("eau", 100.0) <= NIVEAU_ANTICIPATION:       # R1 : on anticipe
             self._recevoir_requete(sender, {"position": pos, "eau": content["eau"],
-                                            "capacite": content.get("capacite", 100.0)})
+                                            "capacite": content.get("capacite", 100.0),
+                                            "etat": content.get("etat")})
 
     def _recevoir_requete(self, sender, content):
         pos = tuple(content.get("position", ()))
@@ -124,15 +127,24 @@ class Ravitailleur:
             besoin = BESOIN_DEFAUT
         besoin = min(besoin, TRANSFERT_MAX)
         eau = float(content.get("eau", BESOIN_DEFAUT))
+        etat = content.get("etat") or "DEMANDE_EAU"
         if self.cible_camion and self.cible_camion["id"] == sender:
-            self.cible_camion.update(pos=pos, tick=self.tick, besoin=besoin, eau=eau)   # R4
+            self.cible_camion.update(pos=pos, tick=self.tick, besoin=besoin, eau=eau,
+                                     etat=etat)                                   # R4
             return
         for e in self.file_attente:
             if e["id"] == sender:
-                e.update(pos=pos, tick=self.tick, besoin=besoin, eau=eau)
+                e.update(pos=pos, tick=self.tick, besoin=besoin, eau=eau, etat=etat)
                 return
         self.file_attente.append({"id": sender, "pos": pos, "tick": self.tick,
-                                  "depuis": self.tick, "besoin": besoin, "eau": eau})
+                                  "depuis": self.tick, "besoin": besoin, "eau": eau,
+                                  "etat": etat})
+
+    def _annuler_requete(self, camion):
+        """Le camion renonce à l'attente (recharge directe) : on arrête de le servir."""
+        self.file_attente = [e for e in self.file_attente if e["id"] != camion]
+        if self.cible_camion is not None and self.cible_camion["id"] == camion:
+            self._abandonner_cible()
 
     # ---------------- Claims entre ravitailleurs (R2) ----------------
     def _ma_cle(self, pos):

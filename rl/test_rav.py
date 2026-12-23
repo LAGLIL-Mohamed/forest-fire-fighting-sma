@@ -2,7 +2,8 @@
 
   python -m rl.test_rav --seeds 400 --alea
 À lancer depuis la racine du projet. Seeds 21000000+ (les mêmes que rl.test_seuil_eau).
-Colonnes en plus : eau livrée, ticks passés par les camions à attendre de l'eau.
+Colonnes en plus : eau livrée, eau utile, eau perdue, ticks passés par les camions à
+attendre de l'eau, eau moyenne au départ du lac.
 """
 import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -19,7 +20,7 @@ from rl import episode, stats_comparaison
 from rl.agent_rav import PolitiqueRavRL
 from rl.agent_drone import PolitiqueDroneRL
 
-EXTRA = ("eau livrée", "attente camions", "eau départ lac")
+EXTRA = ("eau livrée", "eau utile", "eau perdue", "attente camions", "eau départ lac")
 
 
 def _init():
@@ -32,7 +33,7 @@ def _jouer(arg):
     pr = PolitiqueRavRL.charger(modele) if modele else None
     r = episode.jouer(pd, seed, alea_equipe=alea, politique_ravitailleur=pr)
     return (r["cout"], r["maisons_perdues"], r["cases_brulees"], r["eau_livree"],
-            r["attente_eau"], r["eau_depart_lac"])
+            r["eau_utile"], r["eau_perdue"], r["attente_eau"], r["eau_depart_lac"])
 
 
 def main():

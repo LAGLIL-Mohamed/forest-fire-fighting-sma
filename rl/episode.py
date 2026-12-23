@@ -90,9 +90,12 @@ def jouer(politique, seed, max_ticks=MAX_TICKS, alea_equipe=False, politique_cam
     cout = (s["cases_brulees"] + s["feu_cases"] + W["maison"] * perdues
             + W["integrale_feu"] * integrale + W["ignorance"] * ignorance
             + W["crash"] * s["drones_crashes"] + W["detection"] * delai)
+    eau_utile = sum(c.eau_utile for c in sim.camions)
+    eau_perdue = sum(c.eau_perdue for c in sim.camions)
     return {"cout": float(cout), "cases_brulees": float(s["cases_brulees"]),
             "maisons_perdues": float(perdues), "delai_det": float(delai),
             "ignorance": float(ignorance), "crashs": float(s["drones_crashes"]),
             "eteintes": float(s["cases_eteintes"]), "ticks": float(t),
-            "eau_livree": float(s["eau_livree"]), "attente_eau": float(attente_eau),
+            "eau_livree": float(s["eau_livree"]), "eau_utile": float(eau_utile),
+            "eau_perdue": float(eau_perdue), "attente_eau": float(attente_eau),
             "eau_depart_lac": float(np.mean(dep)) if dep else 0.0}

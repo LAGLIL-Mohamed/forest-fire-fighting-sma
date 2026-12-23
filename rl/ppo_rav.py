@@ -4,8 +4,9 @@
 À lancer depuis la racine du projet, après rl.imitation_rav.
 
 Récompense = gain de la partie entière (feu éteint, maisons sauvées), plus une part
-ravitailleur (eau livrée, camions bloqués en attente d'eau). Validation appariée : mêmes
-seeds que les règles, on regarde la différence moyenne ± erreur-type.
+ravitailleur : eau UTILE (reçue par un camion en attente ou à court d'eau), moins l'eau
+PERDUE (non demandée ou trop-plein), les camions bloqués en attente et les camions à sec.
+Validation appariée : mêmes seeds que les règles, différence moyenne ± erreur-type.
 """
 import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -36,9 +37,10 @@ from rl.ppo_camion import _init
 N_GLOB = 8                       # état global vu par la critique (entraînement seulement)
 N_S = N_GR + N_GLOB
 GAMMA = 0.98                     # plus long que le camion : un trajet au lac dure ~30 ticks
-REW_EAU = 0.05                   # gain par unité d'eau livrée
-REW_ATTENTE = 0.02               # pénalité par tick et par camion bloqué en attente
-REW_SEC = 0.02                   # pénalité par camion à sec (réservoir vide)
+REW_EAU = 0.02                   # gain par unité d'eau utile
+REW_EAU_PERDUE = 0.02            # pénalité par unité d'eau livrée sans être utile
+REW_ATTENTE = 0.05               # pénalité par tick et par camion bloqué en attente
+REW_SEC = 0.05                   # pénalité par camion à sec (réservoir vide)
 
 
 class Critique(nn.Module):
@@ -75,7 +77,7 @@ def rollout(pol_r, pol_d, seed, ech, w_ind, alea=False, max_ticks=episode.MAX_TI
     flam_p = int(np.isin(env.type_terrain, (1, 2)).sum())
     mais_p = int((env.type_terrain == 2).sum())
     n_p = int((env.feu_intensite > 0).sum())
-    eau_p, crash_p, calme, T, proxy = 0.0, 0, 0, 0, 0.0
+    eau_p, perte_p, crash_p, calme, T, proxy = 0.0, 0.0, 0, 0, 0, 0.0
 
     for t in range(1, max_ticks + 1):
         T = t
@@ -97,14 +99,17 @@ def rollout(pol_r, pol_d, seed, ech, w_ind, alea=False, max_ticks=episode.MAX_TI
         n = int(brule.sum())
         flam = int(np.isin(env.type_terrain, (1, 2)).sum())
         mais = int((env.type_terrain == 2).sum())
-        eau = sum(r.eau_livree for r in sim.ravitailleurs)
+        eau = sum(c.eau_utile for c in cams)
+        perte = sum(c.eau_perdue for c in cams)
         r = (flam_p - flam) + 8.0 * (mais_p - mais) + 0.01 * n \
             + 5.0 * (sim.drones_crashes - crash_p)
-        r_ind = REW_EAU * (eau - eau_p) - REW_ATTENTE * attente - REW_SEC * sec
+        r_ind = (REW_EAU * (eau - eau_p) - REW_EAU_PERDUE * (perte - perte_p)
+                 - REW_ATTENTE * attente - REW_SEC * sec)
         proxy += r
         rt[t] = r * ech
         ri[t] = r_ind * ech
-        flam_p, mais_p, n_p, crash_p, eau_p = flam, mais, n, sim.drones_crashes, eau
+        flam_p, mais_p, n_p, crash_p, eau_p, perte_p = (flam, mais, n, sim.drones_crashes,
+                                                        eau, perte)
         if n == 0:
             calme += 1
             if calme >= episode.CALME_REQUIS and not departs:
