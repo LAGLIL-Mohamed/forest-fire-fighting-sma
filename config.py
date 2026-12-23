@@ -23,12 +23,12 @@ LOG_PERIODE       = 10
 
 # ---------- Difficulté ----------
 DIFFICULTES = {
-    "Facile":    {"vent_force": 0.2, "humidite": 0.40, "propagation": 0.6, "feux_auto": 0},
-    "Normal":    {"vent_force": 0.5, "humidite": 0.20, "propagation": 1.0, "feux_auto": 0},
-    "Difficile": {"vent_force": 0.8, "humidite": 0.10, "propagation": 1.6, "feux_auto": 60},
-    "Extrême":   {"vent_force": 1.0, "humidite": 0.05, "propagation": 2.5, "feux_auto": 30},
+    "Facile":    {"vent_force": 0.2, "humidite": 0.45, "propagation": 0.5, "feux_auto": 0},
+    "Normal":    {"vent_force": 0.4, "humidite": 0.28, "propagation": 0.8, "feux_auto": 0},
+    "Difficile": {"vent_force": 0.65, "humidite": 0.14, "propagation": 1.3, "feux_auto": 90},
+    "Extrême":   {"vent_force": 0.85, "humidite": 0.08, "propagation": 2.0, "feux_auto": 45},
 }
-FEUX_AUTO_CHOIX = [0, 120, 60, 30, 15]
+FEUX_AUTO_CHOIX = [0, 120, 90, 60, 45, 30, 15]
 
 # ---------- Scénarios : liste de foyers (x, y, côté) ----------
 SCENARIOS = {

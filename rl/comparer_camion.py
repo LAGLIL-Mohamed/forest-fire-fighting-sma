@@ -1,7 +1,7 @@
 """Camions à règles  vs  camions appris (fichier .pt), en partie complète. Drones : drone_im.pt, reste en règles.
 Même seed = même scénario ; écart apparié par seed ; tableau commun (rl/stats_comparaison.py).
 
-  python -m rl.comparer_camion --seeds 400 --alea --debut 25000000 --camion rl/modeles/camion_exp.pt
+  python -m rl.comparer_camion --seeds 400 --alea --debut 25000000 --camion rl/modeles/camion_dag.pt (défaut)
 Seeds neuves : 25000000+ (ou plus pour un test plus puissant : --seeds 1200). Sans autre calcul en parallèle.
 """
 import os
@@ -37,7 +37,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=400)
     ap.add_argument("--debut", type=int, default=25_000_000)
     ap.add_argument("--alea", action="store_true", help="équipes de tailles variées")
-    ap.add_argument("--camion", default="rl/modeles/camion_exp.pt")
+    ap.add_argument("--camion", default="rl/modeles/camion_dag.pt")
     ap.add_argument("--drone", default="rl/modeles/drone_im.pt")
     ap.add_argument("--processus", type=int, default=max(1, min(3, cpu_count() - 1)))
     a = ap.parse_args()

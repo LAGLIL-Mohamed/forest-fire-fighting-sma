@@ -1,7 +1,7 @@
 """Mesure finale du ravitailleur appris contre les règles, mêmes seeds, écart apparié.
 
   python -m rl.test_rav --seeds 400 --alea
-À lancer depuis la racine du projet. Seeds 21000000+ (les mêmes que rl.test_seuil_eau).
+À lancer depuis la racine du projet. Seeds 21000000+. Modèle par défaut : rl/modeles/rav_im.pt.
 Colonnes en plus : eau livrée, eau utile, eau perdue, ticks passés par les camions à
 attendre de l'eau, eau moyenne au départ du lac.
 """
@@ -41,7 +41,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=400)
     ap.add_argument("--debut", type=int, default=21_000_000)
     ap.add_argument("--alea", action="store_true", help="équipes de tailles variées")
-    ap.add_argument("--modele", default="rl/modeles/rav_ppo.pt")
+    ap.add_argument("--modele", default="rl/modeles/rav_im.pt")
     ap.add_argument("--drone", default="rl/modeles/drone_im.pt")
     ap.add_argument("--processus", type=int, default=max(1, min(3, cpu_count() - 1)))
     a = ap.parse_args()

@@ -1,4 +1,4 @@
-# Environnements virtuels (inclut votre dossier .env vu sur l'image)
+# Environnements virtuels (local, non livrés)
 .env/
 venv/
 .venv/
@@ -10,12 +10,13 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Fichiers de logs générés
+# Fichiers générés
 *.log
 simulation_log.txt
+resultats.csv
+rl/donnees/
 
-# Éditeurs de texte / OS (optionnel mais recommandé)
+# Éditeurs de texte / OS
 .vscode/
 .idea/
 .DS_Store
-rl/donnees/

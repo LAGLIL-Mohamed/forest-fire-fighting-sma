@@ -12,7 +12,7 @@ from logger import SimLogger
 MODELES_TOUT = {
     "drone": "rl/modeles/drone_im.pt",
     "camion": "rl/modeles/camion_dag.pt",
-    "ravitailleur": "rl/modeles/rav_ppo.pt",
+    "ravitailleur": "rl/modeles/rav_im.pt",
     "evaluateur": "rl/modeles/evaluateur_foyers.pt",
     "predicteur": "rl/modeles/evaluateur_cnn.pt",
     "chef": "rl/modeles/chef_cfp_im.pt",
@@ -77,7 +77,7 @@ def charger_politique_chef():
 
 
 def charger_politique_ravitailleur():
-    """python main.py --rav rl/modeles/rav_ppo.pt"""
+    """python main.py --rav rl/modeles/rav_im.pt"""
     chemin = _arg("--rav", MODELES_TOUT["ravitailleur"] if "--tout" in sys.argv else None)
     if not _existe(chemin, "ravitailleurs"):
         return None
